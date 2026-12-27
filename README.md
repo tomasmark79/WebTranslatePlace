@@ -66,9 +66,13 @@ and history are not migrated automatically.
 Start translation-api, then open the extension popup. **Translation API URL**
 defaults to `http://127.0.0.1:5001`. Enter the server's base URL without `/translate`
 and press **Save**. Selection, Discord and Element translation use this address.
+The popup checks `/health` automatically when opened and after saving settings,
+showing whether the server is ready, reporting another status, or displaying an
+error. A **Defaults** button appears whenever settings differ from the defaults.
 
 Source language is detected automatically. **TranslatePlace language 1** defaults
 to English, **language 2** to Czech, and **Discord & Element target language** to Czech.
+In Thunderbird, the Discord & Element controls are hidden.
 Select text, then invoke the desired TranslatePlace command:
 
 | Application | Language 1 | Language 2 | macOS language 1 | macOS language 2 |
@@ -88,7 +92,7 @@ editor focused and the draft and selection unchanged until replacement completes
 Use **Show history** in the popup to recover original draft selections and their
 completed translations. This includes Thunderbird compose selections; translations
 while reading email appear only in the separate panel and are not saved to history.
-**History limit** retains 1–1,000 entries (default: 50); lowering it immediately
+**History limit** retains 1–1,000 entries (default: 50); saving a lower limit immediately
 removes the oldest excess entries.
 
 Only text explicitly requested for translation is sent to your configured server.
@@ -159,8 +163,9 @@ toggling of originals.
   the chat can leave the old background worker running alongside new content
   scripts. This can show icons but fail with “The translation server did not
   respond” even though the API is available.
-- **Server unavailable:** check `http://127.0.0.1:5001/health` (or your configured
-  server) for `"status": "ready"`, then verify Ollama and the model are running.
+- **Server unavailable:** the popup displays the live `/health` status directly;
+  you can also check `http://127.0.0.1:5001/health` (or your configured server)
+  for `"status": "ready"`, then verify Ollama and the model are running.
 - **Shortcut does nothing:** check its assigned binding and site access, reload
   the page and select editable text. Protected browser pages cannot be translated.
   For local files in Chromium, enable **Allow access to file URLs**.

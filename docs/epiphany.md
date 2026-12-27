@@ -1,6 +1,6 @@
 # GNOME Web / Epiphany (experimental)
 
-This extension variant is experimental because Epiphany's WebExtensions implementation is experimental. It uses Manifest V2, a persistent background script, `browser_action` and host permissions in `permissions`.
+This extension variant is experimental because Epiphany's WebExtensions implementation is experimental. It uses Manifest V2, persistent background scripts, `browser_action` and host permissions in `permissions`.
 
 Testing with Epiphany 50.6 encountered browser crashes when activating the extension, failed event and message delivery, and crashes when confirming removal. Translation, popup and shortcut behavior are not confirmed to work.
 
