@@ -42,6 +42,14 @@ header p, footer { color: var(--muted); font-size: 12px; }
   border: 1px solid var(--border); border-radius: 5px; font: inherit; }
 #api-status { color: var(--accent); }
 #api-status:not(:empty) { margin-top: 8px; }
+.server-status { font-size: 12px; color: var(--muted); }
+.server-status:not(:empty) { margin-top: 4px; }
+.server-status.ok { color: #1b6e2d; }
+.server-status.error { color: #b42318; }
+@media (prefers-color-scheme: dark) {
+  .server-status.ok { color: #7ee787; }
+  .server-status.error { color: #ff7b72; }
+}
 button:disabled { opacity: .5; cursor: default; }
 .history-visibility { padding: 12px 16px; }
 main { max-height: 390px; overflow-y: auto; scrollbar-color: var(--border) var(--background); }

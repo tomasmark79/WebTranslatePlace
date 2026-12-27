@@ -42,7 +42,7 @@ function loadContent(editor, responses = []) {
     activeElement: editor,
     hasFocus: () => true,
     documentElement: { appendChild: notice => notices.push(notice) },
-    createElement: () => ({ style: {}, setAttribute() {}, remove() {} }),
+    createElement: () => ({ style: {}, setAttribute() {}, remove() { this.removed = true; } }),
     execCommand: () => false
   };
   const chrome = { storage: { local: { get: async () => ({ translationTarget: 'en' }) } }, runtime: {
@@ -126,7 +126,9 @@ test('Ctrl+A vybere český text a dokončený překlad ho nahradí bez odeslán
     q: 'Ahoj světe', source: 'auto', target: 'en'
   });
   assert.equal(calls[1].path, `/translations/${JOB_ID}`);
-  assert.equal(notices.length, 0);
+  assert.equal(notices.length, 1);
+  assert.equal(notices[0].textContent, 'Translating…');
+  assert.equal(notices[0].removed, true);
 });
 
 test('nahradí pouze označenou část, ostatní text zachová', async () => {
@@ -148,7 +150,9 @@ test('změněný návrh během čekání nikdy nepřepíše', async () => {
   };
   await vm.runInContext('translateSelection()', context);
   assert.equal(field.value, 'Ahoj, právě píšu dál');
-  assert.match(notices[0].textContent, /The selection changed during translation/);
+  assert.equal(notices[0].textContent, 'Translating…');
+  assert.equal(notices[0].removed, true);
+  assert.match(notices[1].textContent, /The selection changed during translation.*saved to history/);
 });
 
 test('heslo se nepřekládá ani neposílá serveru', async () => {
@@ -230,7 +234,9 @@ test('Slate nahradí text přes stav editoru, ne přímou změnou DOM', async ()
   await vm.runInContext('translateSelection()', context);
   assert.equal(model, 'Hello');
   assert.equal(editor.textContent, 'Hello');
-  assert.equal(notices.length, 0);
+  assert.equal(notices.length, 1);
+  assert.equal(notices[0].textContent, 'Translating…');
+  assert.equal(notices[0].removed, true);
 });
 
 test('Slate bez potvrzení ponechá český návrh', async () => {
@@ -257,7 +263,8 @@ test('Slate bez potvrzení ponechá český návrh', async () => {
   document.execCommand = () => { throw new Error('Nesmí se měnit pouze DOM'); };
   await vm.runInContext('translateSelection()', context);
   assert.equal(editor.textContent, 'Ahoj');
-  assert.match(notices[0].textContent, /The editor did not accept the translation/);
+  assert.equal(notices[0].removed, true);
+  assert.match(notices[1].textContent, /The editor did not accept the translation/);
 });
 
 test('Completed translations are saved before editor replacement, including changed selections', async () => {
@@ -287,7 +294,8 @@ test('A translation history write failure keeps the original draft', async () =>
     ? Promise.resolve({ ok: false, body: { error: 'Storage is full.' } }) : send(message);
   await vm.runInContext('translateSelection()', h.context);
   assert.equal(field.value, 'Ahoj');
-  assert.match(h.notices[0].textContent, /Storage is full/);
+  assert.equal(h.notices[0].removed, true);
+  assert.match(h.notices[1].textContent, /Storage is full/);
 });
 
 test('Chrome zkratka předá příkaz aktivní kartě', () => {
@@ -327,7 +335,7 @@ test('background předá překlad místnímu serveru a odmítne neznámou cestu'
     chrome, console, AbortSignal,
     fetch: async (url, options) => {
       requests.push({ url, options });
-      return { ok: true, json: async () => ({ status: 'pending', jobId: JOB_ID }) };
+      return { ok: true, status: 202, text: async () => JSON.stringify({ status: 'pending', jobId: JOB_ID }) };
     }
   });
   const response = await new Promise(resolve => messageHandler({
@@ -339,14 +347,20 @@ test('background předá překlad místnímu serveru a odmítne neznámou cestu'
   assert.deepEqual(JSON.parse(requests[0].options.body), {
     q: 'Ahoj', source: 'cs', target: 'en'
   });
+  const health = await new Promise(resolve => messageHandler({
+    type: 'translation-request', path: '/health'
+  }, {}, resolve));
+  assert.equal(health.ok, true);
+  assert.equal(requests[1].url, 'http://127.0.0.1:5001/health');
+  assert.equal(requests[1].options.method, 'GET');
   const rejected = await new Promise(resolve => messageHandler({
     type: 'translation-request', path: '/anything'
   }, {}, resolve));
   assert.equal(rejected.ok, false);
-  assert.equal(requests.length, 1);
+  assert.equal(requests.length, 2);
 });
 
-test('Both translation protocols remove blank-line placeholders while preserving text and whitespace', async () => {
+test('Unified translation protocol removes blank-line placeholders while preserving text and whitespace', async () => {
   let handler;
   const requests = [];
   loadBackground({
@@ -356,7 +370,7 @@ test('Both translation protocols remove blank-line placeholders while preserving
     }, console, AbortSignal,
     fetch: async (url, options) => {
       requests.push(JSON.parse(options.body));
-      return { ok: true, json: async () => ({}), text: async () => '{}' };
+      return { ok: true, status: 200, text: async () => '{}' };
     }
   });
   const send = message => new Promise(resolve => handler(message,
@@ -369,14 +383,8 @@ test('Both translation protocols remove blank-line placeholders while preserving
     ['A\uFEFFhoj\nمی\u200Cروم\n\u200C', 'A\uFEFFhoj\nمی\u200Cروم\n\u200C']
   ]) {
     const body = { q: input, source: 'cs', target: 'en' };
-    for (const message of [
-      { type: 'translation-request', path: '/translate', body },
-      JSON.stringify({ type: 'fetch', args: ['http://127.0.0.1:5001/api/translate',
-        { method: 'POST', body: JSON.stringify(body) }] })
-    ]) {
-      await send(message);
-      assert.deepEqual(requests.at(-1), { q: expected, source: 'cs', target: 'en' });
-    }
+    await send({ type: 'translation-request', path: '/translate', body });
+    assert.deepEqual(requests.at(-1), { q: expected, source: 'cs', target: 'en' });
     assert.equal(body.q, input);
   }
 });
@@ -560,7 +568,7 @@ test('uložená adresa včetně základní cesty řídí POST i polling a změna
     console, AbortSignal,
     fetch: async (url, options) => {
       requests.push([url, options.method]);
-      return { ok: true, json: async () => ({}) };
+      return { ok: true, status: 200, text: async () => '{}' };
     }
   });
   const send = path => new Promise(resolve => handler({
@@ -682,14 +690,7 @@ test('oba skripty mohou běžet v Discordu bez kolize a bez převzetí cizích z
     discord.setActive = active => { globalThis.discordActive = active; };
   `, context);
   await context.discord.start();
-  let replies = 0;
-  const listener = listeners[0];
-  assert.equal(listener({ type: 'translate-selection' }, {}, () => replies++), undefined);
-  assert.equal(listener(JSON.stringify({ type: 'unrelated' }), {}, () => replies++), undefined);
-  assert.equal(replies, 0);
-  assert.equal(listener(JSON.stringify({ type: 'stateChanged', args: [false] }), {}, () => replies++), true);
-  assert.equal(context.discordActive, false);
-  assert.equal(replies, 1);
+  assert.equal(listeners.length, 0);
 });
 
 

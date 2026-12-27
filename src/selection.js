@@ -7,6 +7,13 @@ const TRANSLATION_TIMEOUT_MS = 15 * 60 * 1000;
 const TEXT_INPUT_TYPES = new Set(['text', 'search']);
 let translating = false;
 
+function pollInterval(elapsedMs, baseMs = POLL_INTERVAL_MS) {
+  if (baseMs <= 0) return 0;
+  if (elapsedMs < 5000) return baseMs;
+  if (elapsedMs < 21000) return Math.max(baseMs, 1000);
+  return Math.max(baseMs, 1500);
+}
+
 function activeEditor() {
   let active = document.activeElement;
   while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement;
@@ -61,7 +68,7 @@ function selectionUnchanged(snapshot) {
 
 async function replaceSelection(snapshot, translated) {
   if (!selectionUnchanged(snapshot)) {
-    throw new Error('The selection changed during translation. The original text was kept.');
+    throw new Error('The selection changed during translation. The original text was kept, and the translation was saved to history.');
   }
   if (snapshot.kind === 'editable' && snapshot.editor.matches?.('[data-slate-editor]')) {
     // Slate keeps message content in its own model. A direct DOM change would only
@@ -90,7 +97,7 @@ async function replaceSelection(snapshot, translated) {
   }));
 }
 
-function showNotice(message) {
+function showNotice(message, { persist = false } = {}) {
   const notice = document.createElement('div');
   notice.textContent = message;
   notice.setAttribute('role', 'status');
@@ -98,7 +105,8 @@ function showNotice(message) {
     'padding:10px 14px;border-radius:8px;background:#014380;color:white;border:1px solid #2397ff;' +
     'font:14px sans-serif;box-shadow:0 2px 10px #0005;max-width:360px;';
   document.documentElement.appendChild(notice);
-  setTimeout(() => notice.remove(), 4000);
+  if (!persist) setTimeout(() => notice.remove(), 4000);
+  return notice;
 }
 
 async function request(path, body, apiUrl) {
@@ -111,7 +119,8 @@ async function translate(text, target) {
   const stored = await selectionApi.storage.local.get(['translationApiUrl', 'translationTarget']);
   const apiUrl = stored.translationApiUrl || 'http://127.0.0.1:5001';
   target ??= stored.translationTarget || 'en';
-  const deadline = Date.now() + TRANSLATION_TIMEOUT_MS;
+  const startedAt = Date.now();
+  const deadline = startedAt + TRANSLATION_TIMEOUT_MS;
   let result = await request('/translate', { q: text, source: 'auto', target }, apiUrl);
   if (!/^[a-f0-9]{32}$/.test(result.jobId || '')) {
     throw new Error('The server did not return a valid translation ID.');
@@ -119,7 +128,8 @@ async function translate(text, target) {
   const jobId = result.jobId;
   while (result.status === 'pending') {
     if (Date.now() >= deadline) throw new Error('Translation timed out.');
-    await new Promise(resolve => setTimeout(resolve, POLL_INTERVAL_MS));
+    const waitMs = pollInterval(Date.now() - startedAt);
+    await new Promise(resolve => setTimeout(resolve, waitMs));
     result = await request(`/translations/${jobId}`, undefined, apiUrl);
   }
   if (result.status === 'failed') throw new Error(result.error || 'Translation failed.');
@@ -151,6 +161,7 @@ async function translateSelection(secondary = false) {
     return;
   }
   translating = true;
+  let progressNotice = null;
   try {
     // Save the original selection successfully before starting translation.
     const target = await selectionTarget(secondary);
@@ -158,6 +169,7 @@ async function translateSelection(secondary = false) {
     if (!backup?.ok) {
       throw new Error(backup?.body?.error || 'Could not save the original text. Translation was not started.');
     }
+    progressNotice = showNotice('Translating…', { persist: true });
     const translated = await translate(snapshot.text, target);
     const saved = await selectionApi.runtime.sendMessage({
       type: 'backup-complete', id: backup.id, translatedText: translated
@@ -167,8 +179,11 @@ async function translateSelection(secondary = false) {
     }
     await replaceSelection(snapshot, translated);
   } catch (error) {
+    progressNotice?.remove();
+    progressNotice = null;
     showNotice(error.message);
   } finally {
+    progressNotice?.remove();
     translating = false;
   }
 }

@@ -167,30 +167,25 @@ test('translation cache remains bounded and refreshes reused entries', () => {
   assert.equal(h.translator.translationCache.has('1'), false);
 });
 
-test('background loads Discord state only on Discord requests', async () => {
+test('background loads settings only when handling requests', async () => {
   const listeners = [];
   let reads = 0;
   let writes = 0;
   const context = vm.createContext({ URL, console: quiet,
+    importScripts: file => vm.runInContext(source(file), context),
     [namespace]: {
       commands: { onCommand: { addListener() {} } },
       runtime: { onMessage: { addListener: fn => listeners.push(fn) }, onInstalled: { addListener() {} } },
-      storage: { local: { get: async () => { reads++; return { translatorActive: false }; },
+      storage: { local: { get: async () => { reads++; return {}; },
         set: async () => { writes++; } } }
     }
   });
   vm.runInContext(source('background.js'), context);
   assert.equal(reads, 0);
   assert.equal(writes, 0);
-  const listener = listeners[1];
-  const message = JSON.stringify({ type: 'getState', args: [] });
-  for (const url of ['https://example.com/', 'https://discord.com.example.com/', 'https://support.discord.com/']) {
-    assert.equal(listener(message, { url }, () => assert.fail('Offsite Discord response')), undefined);
-  }
+  const listener = listeners[0];
+  assert.equal(listener(JSON.stringify({ type: 'getState', args: [] }), { url: 'https://example.com/' },
+    () => assert.fail('Legacy string message should be ignored')), undefined);
   assert.equal(reads, 0);
-  const reply = await new Promise(resolve => listener(message,
-    { url: 'https://discord.com/channels/1/2' }, resolve));
-  assert.equal(JSON.parse(reply).isActive, false);
-  assert.equal(reads, 1);
   assert.equal(writes, 0);
 });

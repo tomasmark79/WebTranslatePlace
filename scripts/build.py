@@ -11,7 +11,7 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 ROOT = Path(__file__).resolve().parent.parent
 TARGETS = ("chrome", "firefox", "safari", "epiphany", "thunderbird")
 RUNTIME_FILES = (
-    "background.js", "content.js", "selection.js", "api-settings.js", "popup.js", "popup.html", "popup.css",
+    "background.js", "content.js", "selection.js", "api-settings.js", "languages.js", "popup.js", "popup.html", "popup.css",
     "icons/icon16.png", "icons/icon32.png", "icons/icon48.png", "icons/icon128.png",
 )
 
@@ -47,6 +47,9 @@ def build(target, output_root):
             json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
         )
         suffix = "xpi" if target in ("epiphany", "thunderbird") else "zip"
+        for old_ext in ("zip", "xpi"):
+            for old_archive in output_root.glob(f"webtranslateplace-{target}-*.{old_ext}"):
+                old_archive.unlink()
         package = output_root / f'webtranslateplace-{target}-{manifest["version"]}.{suffix}'
         with ZipFile(package, "w", ZIP_DEFLATED) as archive:
             for name in sorted(("manifest.json", "LICENSE", *runtime_files)):

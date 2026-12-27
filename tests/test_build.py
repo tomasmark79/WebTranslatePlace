@@ -25,7 +25,7 @@ class BuildTests(unittest.TestCase):
     def test_all_packages_share_runtime_and_have_valid_entry_points(self):
         self.build()
         expected_files = {"manifest.json", "LICENSE", "background.js", "content.js", "selection.js", "api-settings.js",
-                          "popup.js", "popup.html", "popup.css", "icons/icon16.png", "icons/icon32.png",
+                          "languages.js", "popup.js", "popup.html", "popup.css", "icons/icon16.png", "icons/icon32.png",
                           "icons/icon48.png", "icons/icon128.png"}
         self.assertEqual(len(list(self.output.glob("webtranslateplace-*"))), 5)
         for target in ("chrome", "firefox", "safari", "epiphany"):
@@ -56,7 +56,7 @@ class BuildTests(unittest.TestCase):
                 if target == "chrome":
                     self.assertEqual(manifest["background"], {"service_worker": "background.js"})
                 else:
-                    self.assertEqual(manifest["background"]["scripts"], ["background.js"])
+                    self.assertEqual(manifest["background"]["scripts"], ["languages.js", "api-settings.js", "background.js"])
                     self.assertNotIn("service_worker", manifest["background"])
                 if target == "firefox":
                     self.assertEqual(manifest["browser_specific_settings"]["gecko"]["id"],
@@ -118,8 +118,11 @@ class BuildTests(unittest.TestCase):
         before = archive.read_bytes()
         stale = self.output / "chrome/removed-script.js"
         stale.write_text("stale")
+        stale_archive = self.output / "webtranslateplace-chrome-0.1.0.zip"
+        stale_archive.write_bytes(b"old")
         self.build("chrome")
         self.assertFalse(stale.exists())
+        self.assertFalse(stale_archive.exists())
         self.assertEqual(archive.read_bytes(), before)
         self.assertFalse((self.output / "firefox").exists())
 

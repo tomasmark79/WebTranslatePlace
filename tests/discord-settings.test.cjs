@@ -25,6 +25,7 @@ function popup(stored = {}, failWrite = false) {
       return nodes.get(id);
     }, createElement: node }
   });
+  vm.runInContext(source('languages.js'), context);
   vm.runInContext(source('api-settings.js'), context);
   vm.runInContext(source('popup.js'), context);
   return { nodes, stored };
@@ -65,9 +66,9 @@ function discord(initialState) {
   const markers = [{ removeAttribute() { this.removed = true; } }];
   const context = vm.createContext({ console: quiet,
     document: { querySelectorAll: () => markers },
-    [namespace]: { storage: { onChanged: { addListener(fn) { settingsListener = fn; } } },
-      runtime: { id: 'test', onMessage: { addListener() {} },
-        sendMessage: async () => JSON.stringify({ isActive: initialState }) } }
+    [namespace]: { storage: { local: { get: async () => ({ translatorActive: initialState }) },
+      onChanged: { addListener(fn) { settingsListener = fn; } } },
+      runtime: { id: 'test', onMessage: { addListener() {} } } }
   });
   vm.runInContext(source('content.js').split('// MAIN ENTRY POINT')[0] +
     '\nglobalThis.Translator = DiscordTranslator;', context);
@@ -104,10 +105,10 @@ test('saved disabled state prevents Discord processing; changes apply without re
 test('an old state response cannot undo a preference change during startup', async () => {
   const h = discord(true);
   let respond;
-  h.context[namespace].runtime.sendMessage = () => new Promise(resolve => { respond = resolve; });
+  h.context[namespace].storage.local.get = () => new Promise(resolve => { respond = resolve; });
   const starting = h.translator.start();
   h.change(false);
-  respond(JSON.stringify({ isActive: true }));
+  respond({ translatorActive: true });
   await starting;
   assert.equal(h.translator.isActive, false);
   assert.equal(h.starts, 0);

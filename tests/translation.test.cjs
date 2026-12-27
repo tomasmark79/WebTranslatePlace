@@ -9,10 +9,10 @@ function load(responses) {
   const context = vm.createContext({
     console, setTimeout,
     [apiNamespace]: { storage: { local: { get: async () => ({}) } }, runtime: { sendMessage: async message => {
-      requests.push(JSON.parse(message));
+      requests.push(message);
       const response = responses.shift();
       if (response instanceof Error) throw response;
-      return JSON.stringify(response);
+      return response;
     } } }
   });
   const source = fs.readFileSync(require('node:path').join(__dirname, '../src/content.js'), 'utf8').split('// MAIN ENTRY POINT')[0];
@@ -23,7 +23,7 @@ function load(responses) {
     globalThis.config = CONFIG;`, context);
   return { context, requests };
 }
-const envelope = (body, ok = true, status = 200) => ({ ok, status, text: JSON.stringify(body) });
+const envelope = (body, ok = true, status = 200) => ({ ok, status, body });
 const job = { status: 'pending', jobId: 'a'.repeat(32) };
 
 test('překlad projde obálkou background skriptu a čekáním na úlohu', async () => {
@@ -32,9 +32,12 @@ test('překlad projde obálkou background skriptu a čekáním na úlohu', async
     envelope({ status: 'done', translatedText: 'Ahoj světe' })
   ]);
   assert.equal(await context.service.translate('Hello world'), 'Ahoj světe');
-  assert.deepEqual(JSON.parse(requests[0].args[1].body), { q: 'Hello world', source: 'auto', target: 'cs' });
-  assert.equal(requests[0].args[0], 'http://127.0.0.1:5001/translate');
-  assert.equal(requests[2].args[1].method, 'GET');
+  assert.equal(requests[0].type, 'translation-request');
+  assert.equal(requests[0].path, '/translate');
+  assert.equal(requests[0].apiUrl, 'http://127.0.0.1:5001');
+  assert.deepEqual(JSON.parse(JSON.stringify(requests[0].body)), { q: 'Hello world', source: 'auto', target: 'cs' });
+  assert.equal(requests[2].path, `/translations/${job.jobId}`);
+  assert.equal(requests[2].body, undefined);
 });
 
 test('rozpracovaný překlad se předává během čekání', async () => {
@@ -61,19 +64,22 @@ test('uložená adresa platí pro nové úlohy, polling zůstane na původním s
     return sendMessage(message);
   };
   assert.equal(await context.service.translate('Hello'), 'Ahoj');
-  assert.equal(requests[0].args[0], 'https://first.example:8443/api/translate');
-  assert.equal(requests[1].args[0], `https://first.example:8443/api/translations/${job.jobId}`);
+  assert.equal(requests[0].apiUrl, 'https://first.example:8443/api');
+  assert.equal(requests[0].path, '/translate');
+  assert.equal(requests[1].apiUrl, 'https://first.example:8443/api');
+  assert.equal(requests[1].path, `/translations/${job.jobId}`);
   assert.equal(await context.service.translate('Hi'), 'Zdravím');
-  assert.equal(requests[2].args[0], 'http://second.example:5002/translate');
+  assert.equal(requests[2].apiUrl, 'http://second.example:5002');
+  assert.equal(requests[2].path, '/translate');
 });
 
 for (const [name, responses, error] of [
-  ['nedostupný server', [{ error: 'Failed to fetch' }], /Failed to fetch/],
+  ['nedostupný server', [{ ok: false, body: { error: 'Failed to fetch' } }], /Failed to fetch/],
   ['plná fronta', [envelope({ error: 'Fronta je plná' }, false, 429)], /Fronta/],
   ['chyba modelu', [envelope(job), envelope({ status: 'failed', error: 'Chyba modelu' })], /Chyba modelu/],
   ['prázdný překlad', [envelope(job), envelope({ status: 'done', translatedText: '' })], /did not return translated/],
   ['nevalid translation ID', [envelope({ status: 'pending', jobId: '../health' })], /valid translation ID/],
-  ['neplatný JSON', [{ ok: true, text: '<html>' }], /invalid response/]
+  ['neplatný JSON', [{ ok: false, body: { error: 'The translation server returned an invalid response.' } }], /invalid response/]
 ]) {
   test(name, async () => {
     const { context } = load(responses);
@@ -95,10 +101,9 @@ test('Discord waits for a four-minute translation and stops at fifteen minutes',
     context.config.POLL_INTERVAL_MS = 500;
     context.setTimeout = (callback, ms) => { elapsed += ms; callback(); };
     context[apiNamespace].runtime.sendMessage = async message => {
-      const path = JSON.parse(message).args[0];
-      return JSON.stringify(envelope(path.endsWith('/translate') ? job
+      return envelope(message.path === '/translate' ? job
         : completes && elapsed >= 240000
-          ? { status: 'done', translatedText: 'Long translation' } : job));
+          ? { status: 'done', translatedText: 'Long translation' } : job);
     };
     if (completes) {
       assert.equal(await context.service.translate('Long text'), 'Long translation');
@@ -156,6 +161,8 @@ test(`background reports API connection errors for ${site}`, async () => {
     console: { log() {}, debug() {}, warn() {}, error() {} },
     fetch: async () => { throw new TypeError('Failed to fetch'); },
     AbortSignal, URL,
+    importScripts: file => vm.runInContext(
+      fs.readFileSync(require('node:path').join(__dirname, '../src', file), 'utf8'), context),
     [apiNamespace]: {
       commands: { onCommand: { addListener() {} } },
       runtime: {
@@ -167,11 +174,13 @@ test(`background reports API connection errors for ${site}`, async () => {
     }
   });
   vm.runInContext(fs.readFileSync(require('node:path').join(__dirname, '../src/background.js'), 'utf8'), context);
-  const reply = await new Promise(resolve => listener(JSON.stringify({
-    type: 'fetch', client: site.includes('discord.com') ? undefined : 'element',
-    args: ['http://127.0.0.1:5001/translate', { method: 'POST' }]
-  }), { url: site }, resolve));
-  assert.match(JSON.parse(reply).error, /127\.0\.0\.1:5001.*Failed to fetch/);
+  const reply = await new Promise(resolve => listener({
+    type: 'translation-request',
+    path: '/translate',
+    body: { q: 'Hello', source: 'auto', target: 'cs' }
+  }, { url: site }, resolve));
+  assert.equal(reply.ok, false);
+  assert.match(reply.body.error, /127\.0\.0\.1:5001.*Failed to fetch/);
 });
 }
 
@@ -304,30 +313,6 @@ test('ruční kliknutí zamění viditelný text a další kliknutí vrátí ori
   assert.equal(translator.messageTranslations.size, 0);
 });
 
-test('automatický režim vytvoří přepínač a nahradí originál', () => {
-  const { context } = load([]);
-  context.document = { createElement: tag => fakeElement(tag.toUpperCase()) };
-  const translator = Object.create(context.Translator.prototype);
-  const parent = fakeElement();
-  const original = fakeElement();
-  original.textContent = 'Hello';
-  parent.insertBefore(original);
-  const icon = fakeElement('BUTTON');
-  Object.assign(translator, {
-    messageTranslations: new Map(), processedMessages: new Set(),
-    TRANSLATION_CLASS: 'discord-translator-translation',
-    FLAG_ICON_CLASS: 'discord-translator-flag-icon',
-    isMessageBeingEdited: () => false,
-    createFlagIcon: () => ({ firstElementChild: icon })
-  });
-  translator.displayTranslation(original, 'Ahoj', 0, '2');
-  assert.equal(original.style.getPropertyValue('display'), 'none');
-  assert.equal(translator.messageTranslations.get('2').translatedElement.textContent, 'Ahoj');
-  translator.toggleTranslation('2');
-  assert.equal(original.style.getPropertyValue('display'), '');
-  assert.equal(translator.messageTranslations.get('2').translatedElement.hidden, true);
-});
-
 test('Discord keeps the original unchanged through partial API results and displays only the completed text', async () => {
   const { context } = load([]);
   context.document = { createElement: tag => fakeElement(tag.toUpperCase()) };
@@ -357,7 +342,7 @@ test('Discord keeps the original unchanged through partial API results and displ
     assert.equal(parent.children.length, 1);
     // Clicking again while waiting must not duplicate the request.
     await translator.translateSingleMessage(original, '1', icon);
-    return JSON.stringify(envelope(responses.shift()));
+    return envelope(responses.shift());
   };
   await translator.translateSingleMessage(original, '1', icon);
   assert.equal(requests, 4);
@@ -383,72 +368,6 @@ test('Discord keeps the original unchanged through partial API results and displ
   assert.equal(icon.getAttribute('aria-busy'), 'false');
   assert.doesNotMatch(icon.innerHTML, /<animate/);
 });
-
-test('další prvek se stejným ID ani obnovený styl neschová hotový překlad', async () => {
-  const { context } = load([]);
-  const original = fakeElement();
-  original.textContent = 'Hello';
-  const duplicate = fakeElement();
-  duplicate.textContent = 'Other markup';
-  const parent = fakeElement();
-  parent.insertBefore(original);
-  parent.insertBefore(duplicate);
-  context.document = {
-    createElement: tag => fakeElement(tag.toUpperCase()),
-    querySelectorAll: () => [original, duplicate]
-  };
-  const translator = Object.create(context.Translator.prototype);
-  const icon = fakeElement('BUTTON');
-  icon.closest = () => null;
-  Object.assign(translator, {
-    messageTranslations: new Map(), processedMessages: new Set(['1']),
-    TRANSLATION_CLASS: 'discord-translator-translation',
-    FLAG_CONTAINER_CLASS: 'discord-translator-flag-container',
-    getMessageId: () => '1', isMessageBeingEdited: () => false
-  });
-  translator.displaySingleTranslation(original, 'Ahoj', '1', icon);
-  const state = translator.messageTranslations.get('1');
-  await translator.addFlagIcons();
-  assert.equal(translator.messageTranslations.get('1'), state);
-  assert.equal(original.style.getPropertyValue('display'), 'none');
-  assert.equal(state.translatedElement.textContent, 'Ahoj');
-
-  original.style.removeProperty('display');
-  await translator.addFlagIcons();
-  assert.equal(original.style.getPropertyValue('display'), 'none');
-  assert.equal(translator.messageTranslations.get('1'), state);
-});
-
-test('po odstranění přeloženého uzlu Discordem se hotový překlad obnoví', async () => {
-  const { context } = load([]);
-  const original = fakeElement();
-  original.textContent = 'Hello';
-  const parent = fakeElement();
-  parent.insertBefore(original);
-  context.document = {
-    createElement: tag => fakeElement(tag.toUpperCase()),
-    querySelectorAll: () => [original]
-  };
-  const translator = Object.create(context.Translator.prototype);
-  const icon = fakeElement('BUTTON');
-  icon.closest = () => null;
-  Object.assign(translator, {
-    messageTranslations: new Map(), processedMessages: new Set(['1']),
-    TRANSLATION_CLASS: 'discord-translator-translation',
-    FLAG_CONTAINER_CLASS: 'discord-translator-flag-container',
-    getMessageId: () => '1', isMessageBeingEdited: () => false,
-    hasFlagNearby: () => false, shouldSkipMessage: () => false,
-    isElementVisible: () => true, analyzeMessageStructure: () => {},
-    createFlagIcon: () => ({ firstElementChild: icon })
-  });
-  translator.displaySingleTranslation(original, 'Ahoj', '1', icon);
-  translator.messageTranslations.get('1').translatedElement.remove();
-  await translator.addFlagIcons();
-  assert.equal(original.style.getPropertyValue('display'), 'none');
-  assert.equal(translator.messageTranslations.get('1').translatedElement.textContent, 'Ahoj');
-  assert.equal(translator.processedMessages.has('1'), true);
-});
-
 
 test('hotový překlad z cache má fajfku a žádnou nekonečnou SVG animaci', async () => {
   const { context } = load([]);
@@ -477,7 +396,7 @@ test('Discord uses the selected target and automatic source detection', async ()
   const { context, requests } = load([envelope(job), envelope({ status: 'done', translatedText: 'Hallo' })]);
   context[apiNamespace].storage.local.get = async () => ({ translationTarget: 'en', discordTarget: 'de' });
   assert.equal(await context.service.translate('Hello'), 'Hallo');
-  assert.deepEqual(JSON.parse(requests[0].args[1].body), { q: 'Hello', source: 'auto', target: 'de' });
+  assert.deepEqual(JSON.parse(JSON.stringify(requests[0].body)), { q: 'Hello', source: 'auto', target: 'de' });
 });
 
 
@@ -485,7 +404,7 @@ test('Discord preserves the legacy shared language before separate settings are 
   const { context, requests } = load([envelope(job), envelope({ status: 'done', translatedText: 'Hallo' })]);
   context[apiNamespace].storage.local.get = async () => ({ translationTarget: 'de' });
   await context.service.translate('Hello');
-  assert.equal(JSON.parse(requests[0].args[1].body).target, 'de');
+  assert.equal(requests[0].body.target, 'de');
 });
 
 function groupedElement(specs) {

@@ -30,17 +30,19 @@ const CONFIG = {
 
 
   // Translation settings
-  API_DELAY_MS: 50,                   // Delay between translation requests
   UPDATE_DEBOUNCE_MS: 150,            // Coalesce message/scroll changes
   MAX_CACHE_ENTRIES: 200,             // Bound retained translations per tab
   TRANSLATION_API_URL: 'http://127.0.0.1:5001', // Default; overridden by extension settings
   TRANSLATION_TIMEOUT_MS: 15 * 60 * 1000, // Total timeout including queue time
   POLL_INTERVAL_MS: 500,
-
-  // UI settings
-  DEBUG_STYLING: false,               // Yellow background + red border for translations
-  MANUAL_TRANSLATION: true,           // Enable manual translation with flag icon click
 };
+
+function pollInterval(elapsedMs, baseMs = CONFIG.POLL_INTERVAL_MS) {
+  if (baseMs <= 0) return 0;
+  if (elapsedMs < 5000) return baseMs;
+  if (elapsedMs < 21000) return Math.max(baseMs, 1000);
+  return Math.max(baseMs, 1500);
+}
 
 // ============================================================================
 // UTILITY FUNCTIONS
@@ -104,35 +106,25 @@ const logger = {
 class TranslationService {
   /** Short requests keep the service worker responsive during slow CPU translation. */
   static async request(path, body, apiUrl = CONFIG.TRANSLATION_API_URL) {
-    const responseText = await extensionApi.runtime.sendMessage(JSON.stringify({
-      type: 'fetch',
-      client: CONFIG.CHAT_CLIENT,
-      args: [apiUrl + path, {
-        method: body === undefined ? 'GET' : 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        ...(body === undefined ? {} : { body: JSON.stringify(body) })
-      }]
-    }));
-    if (!responseText) throw new Error('The translation server did not respond.');
-    const envelope = JSON.parse(responseText);
-    if (envelope.error) throw new Error(envelope.error);
-    let response;
-    try {
-      response = JSON.parse(envelope.text);
-    } catch {
-      throw new Error('The translation server returned an invalid response.');
+    const response = await extensionApi.runtime.sendMessage({
+      type: 'translation-request',
+      path,
+      body,
+      apiUrl
+    });
+    if (!response) throw new Error('The translation server did not respond.');
+    if (!response.ok) {
+      throw new Error(response.body?.error || `Translation server error: HTTP ${response.status}`);
     }
-    if (!envelope.ok) {
-      throw new Error(response.error || `Translation server error: HTTP ${envelope.status}`);
-    }
-    return response;
+    return response.body;
   }
 
   static async translate(text, onProgress) {
     // Keep submission and polling on the same server, even if settings change.
     const stored = await extensionApi.storage.local.get(['translationApiUrl', 'discordTarget', 'translationTarget']);
     const apiUrl = stored.translationApiUrl || CONFIG.TRANSLATION_API_URL;
-    const deadline = Date.now() + CONFIG.TRANSLATION_TIMEOUT_MS;
+    const startedAt = Date.now();
+    const deadline = startedAt + CONFIG.TRANSLATION_TIMEOUT_MS;
     let response = await this.request('/translate', {
       q: text, source: 'auto', target: stored.discordTarget || stored.translationTarget || 'cs'
     }, apiUrl);
@@ -145,7 +137,7 @@ class TranslationService {
         onProgress?.(response.partialText);
       }
       if (Date.now() >= deadline) throw new Error('Translation timed out. Try again.');
-      await delay(CONFIG.POLL_INTERVAL_MS);
+      await delay(pollInterval(Date.now() - startedAt));
       response = await this.request(`/translations/${jobId}`, undefined, apiUrl);
     }
     if (response.status === 'failed') throw new Error(response.error || 'Translation failed.');
@@ -401,13 +393,10 @@ class DiscordTranslator {
     logger.log(`  Debug Verbose: ${CONFIG.DEBUG_VERBOSE}`);
     logger.log(`  Debug API: ${CONFIG.DEBUG_API_REQUESTS}`);
     logger.log('  Target Language: configured in extension settings');
-    logger.log(`  API Delay: ${CONFIG.API_DELAY_MS}ms`);
     logger.log(`  Update debounce: ${CONFIG.UPDATE_DEBOUNCE_MS}ms`);
-    logger.log(`  Debug Styling: ${CONFIG.DEBUG_STYLING ? 'ON (yellow+red)' : 'OFF (subtle gray)'}`);
-    logger.log(`  Manual Translation: ${CONFIG.MANUAL_TRANSLATION ? 'ON (flag icons)' : 'OFF (auto-translate)'}`);
     logger.log('='.repeat(60));
 
-    // Apply setting changes to all open Discord tabs.
+    // Apply setting changes to all open Discord and Element tabs.
     const onSettingsChanged = (changes, area) => {
       if (area === 'local' && changes.discordTarget &&
           changes.discordTarget.newValue !== changes.discordTarget.oldValue && !this.context?.isInvalid) {
@@ -425,57 +414,33 @@ class DiscordTranslator {
       extensionApi.storage?.onChanged?.removeListener(onSettingsChanged);
     });
 
-    // Get initial state from background (but default to ON)
+    // Get initial state from storage (defaults to ON).
     await this.checkState();
 
-    // Listen for state changes (for manual toggle if needed)
-    extensionApi.runtime.onMessage.addListener((message, sender, sendResponse) => {
-      if (typeof message !== 'string') return;
-      try {
-        const { type, args } = JSON.parse(message);
-        if (type !== 'stateChanged') return;
-        if (type === 'stateChanged') {
-          const [isActive] = args;
-          this.setActive(isActive);
-          sendResponse(JSON.stringify({ success: true }));
-        }
-      } catch (error) {
-        logger.error('Error handling message:', error);
-      }
-      return true;
-    });
-
-    // Always start processing automatically on Discord
-    logger.log('🚀 Starting automatic message translation...');
+    logger.log('🚀 Starting message translation...');
     await this.startProcessing();
   }
 
   /**
-   * Check current state from background
+   * Check current state from storage
    */
   async checkState() {
     const revision = this.stateRevision;
-    // Check if extension runtime is still valid
     if (!getExtensionContextId()) {
       logger.error('WebExtension runtime not available');
-      this.isActive = true; // Default to ON for automatic translation
+      this.isActive = true;
       return;
     }
 
     try {
-      const response = await extensionApi.runtime.sendMessage(JSON.stringify({
-        type: 'getState',
-        client: CONFIG.CHAT_CLIENT,
-        args: []
-      }));
-      const state = JSON.parse(response);
+      const stored = await extensionApi.storage.local.get('translatorActive');
       if (revision !== this.stateRevision) return;
-      this.isActive = state.isActive ?? true; // Default to ON if undefined
-      logger.log(`📊 Current state: ${this.isActive ? 'ON (automatic)' : 'OFF'}`);
+      this.isActive = stored?.translatorActive !== false;
+      logger.log(`📊 Current state: ${this.isActive ? 'ON' : 'OFF'}`);
     } catch (error) {
       logger.error('Error checking state:', error);
       if (revision !== this.stateRevision) return;
-      this.isActive = true; // Default to ON on error for automatic translation
+      this.isActive = true;
     }
   }
 
@@ -587,31 +552,6 @@ class DiscordTranslator {
     this.translationCache.set(text, translation);
     while (this.translationCache.size > CONFIG.MAX_CACHE_ENTRIES) {
       this.translationCache.delete(this.translationCache.keys().next().value);
-    }
-  }
-
-  /**
-   * Send stats to background
-   */
-  async sendStats() {
-    // Check if extension runtime is still valid
-    if (!getExtensionContextId()) {
-      logger.debug('WebExtension runtime not available, skipping stats update');
-      return;
-    }
-
-    try {
-      await extensionApi.runtime.sendMessage(JSON.stringify({
-        type: 'updateStats',
-        client: CONFIG.CHAT_CLIENT,
-        args: [{
-          translated: this.messageTranslations.size,
-          cached: this.translationCache.size
-        }]
-      }));
-    } catch (error) {
-      // Background might not be ready or extension was reloaded, ignore
-      logger.debug('Failed to send stats:', error.message);
     }
   }
 
@@ -864,109 +804,6 @@ class DiscordTranslator {
   }
 
   /**
-   * Add clickable translation icons to messages for manual translation
-   */
-  async addFlagIcons(allMessages = document.querySelectorAll(
-    `[class*="markup"]:not(.${this.TRANSLATION_CLASS})`
-  )) {
-    
-    logger.debug(`Found ${allMessages.length} total messages to check for translation icons`);
-
-    let flagsAdded = 0;
-    let flagsSkipped = 0;
-
-    for (const messageElement of allMessages) {
-      try {
-        const messageId = this.getMessageId(messageElement);
-
-        const previous = this.messageTranslations.get(messageId);
-        let translationToRestore = null;
-        if (previous && (previous.element !== messageElement ||
-            !previous.translatedElement.isConnected)) {
-          // Several elements within one message can share an ID. While the existing
-          // translation is in the DOM, another element must not restore the original.
-          if (previous.element !== messageElement && previous.element.isConnected &&
-              previous.translatedElement.isConnected) {
-            flagsSkipped++;
-            continue;
-          }
-          if (previous.complete && previous.text === messageElement.textContent.trim()) {
-            translationToRestore = previous.translation;
-          }
-          this.restoreTranslation(previous);
-          this.messageTranslations.delete(messageId);
-          this.processedMessages.delete(messageId);
-        } else if (previous?.showingTranslation &&
-                   messageElement.style.getPropertyValue('display') !== 'none') {
-          // Discord may overwrite the original node's inline style when rendering.
-          this.setTranslationVisible(previous, true);
-        }
-        
-        // Skip messages being edited
-        if (this.isMessageBeingEdited(messageElement)) {
-          flagsSkipped++;
-          continue;
-        }
-        
-        // Skip if already has flag icon
-        if (this.processedMessages.has(messageId) && this.hasFlagNearby(messageElement)) {
-          flagsSkipped++;
-          continue;
-        }
-        
-        // Check if flag already exists near this message
-        if (this.hasFlagNearby(messageElement)) {
-          this.processedMessages.add(messageId);
-          flagsSkipped++;
-          continue;
-        }
-
-        // Skip if message is already translated
-        if (this.messageTranslations.has(messageId)) {
-          this.processedMessages.add(messageId);
-          flagsSkipped++;
-          continue;
-        }
-
-        // Skip embeds and replies (same logic as in processMessages)
-        if (this.shouldSkipMessage(messageElement)) {
-          continue;
-        }
-
-        // Skip if no content
-        const hasContent = messageElement.textContent.trim().length > 0;
-        if (!hasContent) {
-          continue;
-        }
-
-        // Only add flag to visible messages
-        if (!this.isElementVisible(messageElement)) {
-          continue;
-        }
-
-        // Debug message structure if needed
-        this.analyzeMessageStructure(messageElement);
-
-        // Find a good place to add the translation icon
-        const flagContainer = this.createFlagIcon(messageElement, messageId);
-        if (flagContainer) {
-          flagsAdded++;
-          this.processedMessages.add(messageId);
-          if (translationToRestore) {
-            this.displaySingleTranslation(messageElement, translationToRestore, messageId,
-                                          flagContainer.firstElementChild);
-          }
-        }
-
-      } catch (error) {
-        logger.error('Error adding translation icon:', error);
-      }
-    }
-
-    logger.log(`� Translation icons: ${flagsAdded} added, ${flagsSkipped} skipped`);
-  }
-
-  /**
    * Check if message is being edited
    */
   isMessageBeingEdited(messageElement) {
@@ -1078,100 +915,6 @@ class DiscordTranslator {
     }
   }
   
-  /**
-   * Check if flag can be placed inline with message
-   */
-  canPlaceInline(messageElement) {
-    const style = window.getComputedStyle(messageElement);
-    const parent = messageElement.parentElement;
-    const parentStyle = window.getComputedStyle(parent);
-    
-    return (
-      style.display.includes('inline') ||
-      parentStyle.display === 'flex' ||
-      parent.tagName.toLowerCase() === 'span'
-    );
-  }
-  
-  /**
-   * Find the message wrapper/container in Discord's structure
-   */
-  findMessageWrapper(messageElement) {
-    let current = messageElement.parentElement;
-    let depth = 0;
-    const maxDepth = 5; // Prevent infinite loops
-    
-    while (current && current !== document.body && depth < maxDepth) {
-      const classList = Array.from(current.classList || []).join(' ');
-      const className = current.className || '';
-      
-      // Look for Discord message content patterns
-      if (
-        classList.includes('messageContent') ||
-        classList.includes('markup') && current !== messageElement ||
-        className.includes('content') ||
-        current.querySelector('[class*="timestamp"]') // Messages usually have timestamps nearby
-      ) {
-        logger.debug(`Found wrapper at depth ${depth}:`, current.className);
-        return current;
-      }
-      
-      current = current.parentElement;
-      depth++;
-    }
-    
-    return null;
-  }
-  
-  /**
-   * Check if there's already a flag icon near this message
-   */
-  hasFlagNearby(messageElement) {
-    // Check siblings
-    const parent = messageElement.parentElement;
-    if (!parent) return false;
-    
-    // Check next/previous siblings
-    const siblings = Array.from(parent.children);
-    const messageIndex = siblings.indexOf(messageElement);
-    
-    // Check 2 siblings in each direction
-    for (let i = Math.max(0, messageIndex - 2); i <= Math.min(siblings.length - 1, messageIndex + 2); i++) {
-      const sibling = siblings[i];
-      if (sibling.classList?.contains(this.FLAG_CONTAINER_CLASS) ||
-          sibling.querySelector(`.${this.FLAG_CONTAINER_CLASS}`)) {
-        return true;
-      }
-    }
-    
-    // Check if parent contains a flag
-    return parent.querySelector(`.${this.FLAG_CONTAINER_CLASS}`) !== null;
-  }
-
-  /**
-   * Debug helper - analyze message structure for flag placement
-   */
-  analyzeMessageStructure(messageElement) {
-    if (!CONFIG.DEBUG_ENABLED) return;
-    
-    const messageId = this.getMessageId(messageElement);
-    const parent = messageElement.parentElement;
-    const style = window.getComputedStyle(messageElement);
-    const parentStyle = window.getComputedStyle(parent);
-    
-    logger.debug(`Message structure analysis [${messageId}]:`, {
-      element: messageElement.tagName,
-      elementClass: messageElement.className,
-      elementDisplay: style.display,
-      parent: parent.tagName,
-      parentClass: parent.className,
-      parentDisplay: parentStyle.display,
-      canPlaceInline: this.canPlaceInline(messageElement),
-      hasWrapper: !!this.findMessageWrapper(messageElement),
-      hasFlagNearby: this.hasFlagNearby(messageElement)
-    });
-  }
-
   /**
    * Create the flag icon element
    */
@@ -1500,304 +1243,14 @@ class DiscordTranslator {
       return;
     }
 
-    // If manual translation mode is enabled, add flag icons instead of auto-translating
-    if (CONFIG.MANUAL_TRANSLATION) {
-      await this.addGroupedFlagIcons(allMessages);
-      return;
-    }
-
-    // Filter messages that haven't been processed and have content
-    let processedCount = 0;
-    let noContentCount = 0;
-    let hasTranslationCount = 0;
-    let alreadyInSetCount = 0;
-    let notVisibleCount = 0;
-
-    const messageElements = [...allMessages].filter(el => {
-      // Get unique message ID
-      const messageId = this.getMessageId(el);
-
-      // Skip messages being edited
-      if (this.isMessageBeingEdited(el)) {
-        logger.debug('Skipping message in edit mode');
-        return false;
-      }
-
-      // Check if already processed using our Set
-      const alreadyProcessed = this.processedMessages.has(messageId);
-      if (alreadyProcessed) {
-        alreadyInSetCount++;
-        return false;
-      }
-
-      // Skip embeds (YouTube previews, images, etc.)
-      // Embeds are usually in elements with parent having "message-accessories" or similar
-      let current = el.parentElement;
-      while (current && current !== document.body) {
-        const classList = current.classList ? Array.from(current.classList).join(' ') : '';
-        const className = current.className || '';
-
-        // Check for embed-related classes
-        if (classList.includes('embed') ||
-          classList.includes('messageAccessories') ||
-          classList.includes('container') && classList.includes('embedWrapper') ||
-          className.includes('embed') ||
-          current.id?.includes('message-accessories')) {
-          logger.debug(`⏭️ Skipping embed element [${messageId}]`);
-          return false;
-        }
-        current = current.parentElement;
-      }
-
-      // Skip if element is inside a reply/quote
-      let parent = el.parentElement;
-      while (parent && parent !== document.body) {
-        const classList = parent.classList ? Array.from(parent.classList).join(' ') : '';
-        if (classList.includes('repliedMessage') ||
-          classList.includes('repliedText') ||
-          parent.id?.startsWith('message-reply-context')) {
-          logger.debug(`⏭️ Skipping quoted/reply element [${messageId}]`);
-          return false;
-        }
-        parent = parent.parentElement;
-      }
-
-      const hasContent = el.textContent.trim().length > 0;
-
-      if (!hasContent) {
-        noContentCount++;
-        return false;
-      }
-
-      // IMPORTANT: Only translate visible messages for faster response
-      const isVisible = this.isElementVisible(el);
-      if (!isVisible) {
-        notVisibleCount++;
-        return false;
-      }
-
-      return true;
-    }); // Process messages in order: OLDEST FIRST (top to bottom)
-
-    logger.log(`📊 Message filtering: Total=${allMessages.length}, AlreadyProcessed=${alreadyInSetCount}, NoContent=${noContentCount}, NotVisible=${notVisibleCount}, ToProcess=${messageElements.length}`);
-    logger.log(`🔄 Processing order: OLDEST FIRST (top to bottom)`);
-    logger.log(`💾 Processed messages in Set: ${this.processedMessages.size}`);
-
-    if (!messageElements.length) {
-      logger.debug('No new messages found, will retry in next cycle');
-      return;
-    }
-
-    logger.log(`Found ${messageElements.length} new messages to translate (all visible on screen)`);
-
-    // Process ALL visible messages (no batch limit needed since we only process visible messages)
-    const messagesToProcess = messageElements;
-
-    const htmlPlaceholders = new Map();
-
-    const extractTextParts = (element, elementIndex) => {
-      // Clone element to safely remove quoted/reply content and embeds
-      const clone = element.cloneNode(true);
-
-      // Remove Discord reply/quote elements (citations)
-      const quotesToRemove = clone.querySelectorAll(
-        '[class*="repliedMessage"], ' +
-        '[class*="repliedText"], ' +
-        '[class*="blockquote"], ' +
-        '[id^="message-reply-context"]'  // Remove reply context by ID
-      );
-      quotesToRemove.forEach(quote => quote.remove());
-
-      // Remove embed elements (YouTube previews, images, etc.)
-      const embedsToRemove = clone.querySelectorAll(
-        '[class*="embed"], ' +
-        '[class*="embedWrapper"], ' +
-        '[class*="messageAccessories"], ' +
-        '[id^="message-accessories"]'
-      );
-      embedsToRemove.forEach(embed => embed.remove());
-
-      // Remove code blocks - we want to translate text around them, but not the code itself
-      // First remove all <pre> elements (which contain the code blocks)
-      const preElements = clone.querySelectorAll('pre');
-      preElements.forEach(pre => {
-        logger.debug('Removing <pre> element from message ' + elementIndex);
-        pre.remove();
-      });
-      
-      // Then remove any remaining <code> elements (inline code)
-      const codeElements = clone.querySelectorAll('code');
-      codeElements.forEach(code => {
-        logger.debug('Removing <code> element from message ' + elementIndex);
-        code.remove();
-      });
-
-      // Get text without quotes, embeds, and code blocks
-      let text = clone.textContent.trim();
-
-      if (text.length === 0) {
-        logger.debug(`Message ${elementIndex}: Empty after removing quotes/embeds/code`);
-        return [];
-      }
-
-      // Remove URLs from text (don't translate links)
-      // Matches http://, https://, www. links, and discord.gg links
-      const urlRegex = /https?:\/\/[^\s]+|www\.[^\s]+|discord\.gg\/[^\s]+/gi;
-      const originalText = text;
-      text = text.replace(urlRegex, '').trim();
-
-      // If text was ONLY URLs, skip translation
-      if (text.length === 0) {
-        logger.debug(`Message ${elementIndex}: Only URLs, skipping translation`);
-        return [];
-      }
-
-      // Skip if text is too short after removing URLs (probably just emoji or reaction)
-      if (text.length < 3) {
-        logger.debug(`Message ${elementIndex}: Text too short after URL removal (${text.length} chars): "${text}"`);
-        return [];
-      }
-
-      // Log if URLs were removed
-      if (originalText !== text) {
-        logger.debug(`Message ${elementIndex}: Removed URLs, text: "${originalText.substring(0, 50)}..." -> "${text.substring(0, 50)}..."`);
-      }
-
-      return [text];
-    };
-
-    // Track which messageIds we've already seen in this batch
-    const seenMessageIds = new Set();
-
-    const textsToTranslate = messagesToProcess
-      .map((element, index) => {
-        const messageId = this.getMessageId(element);
-
-        // Skip if we've already seen this messageId (multiple markup elements for same message)
-        if (seenMessageIds.has(messageId)) {
-          logger.debug(`⏭️ Skipping duplicate messageId: ${messageId}`);
-          return null;
-        }
-        seenMessageIds.add(messageId);
-
-        const parts = extractTextParts(element, index);
-        const text = parts.join('');
-        logger.debug(`Message ${index} [${messageId}]: "${text.substring(0, 100)}${text.length > 100 ? '...' : ''}"`);
-
-        // If text is in cache, display cached translation and mark as processed
-        if (this.translationCache.has(text)) {
-          const cachedTranslation = this.translationCache.get(text);
-          logger.debug(`📦 Using cached translation for message ${index} [${messageId}]`);
-          try {
-            // Check if element still exists in DOM
-            if (element && element.isConnected) {
-              this.displayTranslation(element, cachedTranslation, index, messageId);
-            } else {
-              logger.debug(`⏭️ Cached element ${index} [${messageId}] no longer in DOM`);
-              this.processedMessages.add(messageId);
-            }
-          } catch (displayError) {
-            logger.error(`❌ Error displaying cached translation [${messageId}]:`, displayError);
-            this.processedMessages.add(messageId);
-          }
-          return null; // Skip this item
-        }
-
-        return { element, text, index, messageId }; // Store element reference and ID
-      })
-      .filter(item => item !== null && item.text);
-
-    logger.log('Texts to translate:', textsToTranslate.length, 'of', messageElements.length);
-
-    // Show some sample texts
-    if (textsToTranslate.length > 0) {
-      logger.log('Sample texts to translate:', textsToTranslate.slice(0, 3).map(item => `"${item.text.substring(0, 50)}..."`));
-    }
-
-    if (textsToTranslate.length === 0) {
-      logger.debug('All messages already cached, will check again in next cycle');
-      return;
-    }
-
-    try {
-      for (const { element, text, index, messageId } of textsToTranslate) {
-        if (document.hidden || !this.isActive || this.context.isInvalid) break;
-        const revision = this.stateRevision;
-        const isCurrent = () => this.isActive && revision === this.stateRevision &&
-          !this.context.isInvalid;
-        try {
-          if (!element?.isConnected) continue;
-          const translatedText = await this.translateText(text);
-          if (!isCurrent()) break;
-          this.cacheTranslation(text, translatedText);
-          if (this.messageTranslations.has(messageId)) {
-            this.updateTranslation(messageId, translatedText, true);
-          } else if (element.isConnected) {
-            this.displayTranslation(element, translatedText, index, messageId);
-          }
-        } catch (error) {
-          if (!isCurrent()) break;
-          const state = this.messageTranslations.get(messageId);
-          if (state && !state.complete) {
-            this.restoreTranslation(state);
-            this.messageTranslations.delete(messageId);
-            this.processedMessages.delete(messageId);
-            element?.removeAttribute(this.PROCESSED_ATTRIBUTE);
-          }
-          // An error is not a translation; the next cycle may retry the request.
-          logger.error(`Translation of message [${messageId}] failed:`, error);
-          break;
-        }
-        await delay(CONFIG.API_DELAY_MS);
-      }
-
-      logger.log('💾 Cache now contains:', this.translationCache.size, 'translations');
-      logger.log('✅ All translations displayed immediately after each API call');
-
-
-    } catch (error) {
-      logger.error('Translation error:', error);
-      logger.error('Error details:', {
-        message: error.message,
-        stack: error.stack,
-        name: error.name
-      });
-    }
-
-    // Send stats to background after processing
-    await this.sendStats();
+    await this.addGroupedFlagIcons(allMessages);
   }
-
-  /**
-   * Display a single translation immediately after it's translated
-   */
-  displayTranslation(messageElement, translatedText, index, messageId, complete = true) {
-    if (!messageElement?.isConnected || !translatedText?.trim()) return;
-    if (this.processedMessages.has(messageId)) return;
-
-    try {
-      let flagIcon = messageElement.parentElement.querySelector(
-        `.${this.FLAG_ICON_CLASS}[data-message-id="${messageId}"]`
-      );
-      if (!flagIcon) {
-        flagIcon = this.createFlagIcon(messageElement, messageId)?.firstElementChild;
-      }
-      if (!flagIcon) throw new Error('Could not create the translation toggle icon.');
-      this.displaySingleTranslation(messageElement, translatedText, messageId, flagIcon, complete);
-      this.processedMessages.add(messageId);
-      messageElement.setAttribute(this.PROCESSED_ATTRIBUTE, '1');
-    } catch (error) {
-      logger.error(`Could not display the translation of message [${messageId}]:`, error);
-    }
-  }
-
 }
 
 /** Element uses the same translation lifecycle and controls as Discord. */
 class ElementTranslator extends DiscordTranslator {
   constructor(context) {
     super(context);
-    CONFIG.CHAT_CLIENT = 'element';
     this.rowSelector = '.mx_EventTile, [data-testid="event-tile"]';
     this.senderSelector = '.mx_EventTile_sender, [data-testid="event-tile-slot-sender"]';
     this.messageSelector = `.mx_MTextBody:not(.${this.TRANSLATION_CLASS})`;

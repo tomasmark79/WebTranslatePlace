@@ -15,6 +15,8 @@ const backgroundListeners = [];
 const quiet = { log() {}, debug() {}, warn() {}, error: console.error };
 const background = vm.createContext({
   console: quiet, AbortSignal, URL,
+  importScripts: file => vm.runInContext(
+    fs.readFileSync(require('node:path').join(__dirname, '../src', file), 'utf8'), background),
   fetch: (url, options) => fetch(url, {
     ...options, headers: { ...options.headers, Origin: origin }
   }),

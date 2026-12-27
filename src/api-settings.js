@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 const composerApi = globalThis.browser ?? globalThis.chrome;
-const API_SETTINGS = {
+const API_SETTINGS = globalThis.API_SETTINGS = {
   key: 'translationApiUrl',
   defaultUrl: 'http://127.0.0.1:5001',
   normalize(value) {

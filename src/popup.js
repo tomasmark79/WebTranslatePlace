@@ -26,6 +26,49 @@ const discordTargetField = document.getElementById('discord-target');
 const secondaryTargetField = document.getElementById('secondary-translation-target');
 const targetField = document.getElementById('translation-target');
 const historyCount = document.getElementById('history-count');
+const serverStatus = document.getElementById('server-status');
+
+function populateLanguages(select, defaultCode) {
+  if (!select || !Array.isArray(globalThis.WTP_LANGUAGES) || !select.appendChild) return;
+  for (const [code, label] of globalThis.WTP_LANGUAGES) {
+    const option = document.createElement('option');
+    option.value = code;
+    option.textContent = label;
+    if (code === defaultCode) option.selected = true;
+    select.appendChild(option);
+  }
+}
+
+populateLanguages(targetField, 'en');
+populateLanguages(secondaryTargetField, 'cs');
+populateLanguages(discordTargetField, 'cs');
+
+async function checkServerHealth(apiUrl) {
+  if (!serverStatus) return;
+  try {
+    const result = await composerApi.runtime.sendMessage({
+      type: 'translation-request',
+      path: '/health',
+      apiUrl
+    });
+    serverStatus.classList?.remove('ok', 'error');
+    if (result?.ok && result.body?.status === 'ready') {
+      serverStatus.textContent = 'Server ready';
+      serverStatus.classList?.add('ok');
+    } else if (result?.ok && result.body?.status) {
+      serverStatus.textContent = `Server status: ${result.body.status}`;
+    } else if (result?.ok === false) {
+      serverStatus.textContent = result.body?.error || 'Server unavailable';
+      serverStatus.classList?.add('error');
+    } else {
+      serverStatus.textContent = '';
+    }
+  } catch (error) {
+    serverStatus.classList?.remove('ok', 'error');
+    serverStatus.textContent = error?.message || 'Server unavailable';
+    serverStatus.classList?.add('error');
+  }
+}
 
 composerApi.storage.local.get('translatorActive').then(stored => {
   discordToggle.checked = stored.translatorActive !== false;
@@ -81,6 +124,7 @@ apiForm.addEventListener('submit', async event => {
     apiField.value = apiUrl;
     await render();
     apiStatus.textContent = 'Settings saved.';
+    void checkServerHealth(apiUrl);
   } catch (error) {
     apiStatus.textContent = error.message;
   } finally {
@@ -101,6 +145,7 @@ apiReset.addEventListener('click', () => {
 
 API_SETTINGS.load().then(url => {
   apiField.value = url;
+  void checkServerHealth(url);
 }).catch(error => {
   apiField.value = API_SETTINGS.defaultUrl;
   apiStatus.textContent = error.message;

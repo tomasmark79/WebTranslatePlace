@@ -13,6 +13,8 @@
   ],
   "background": {
     "scripts": [
+      "languages.js",
+      "api-settings.js",
       "background.js",
       "thunderbird-background.js"
     ],

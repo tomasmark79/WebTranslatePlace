@@ -1,6 +1,8 @@
 {
   "background": {
     "scripts": [
+      "languages.js",
+      "api-settings.js",
       "background.js"
     ],
     "persistent": false

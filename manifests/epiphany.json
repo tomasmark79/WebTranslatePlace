@@ -2,6 +2,8 @@
   "manifest_version": 2,
   "background": {
     "scripts": [
+      "languages.js",
+      "api-settings.js",
       "background.js"
     ],
     "persistent": true
