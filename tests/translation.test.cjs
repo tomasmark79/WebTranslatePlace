@@ -790,3 +790,254 @@ test('editing a message while its group request is running discards the stale re
   assert.equal(h.translator.translationCache.has('One'), false);
   assert.equal(h.translator.messageTranslations.get(h.messages[1].id).translation, 'Dva');
 });
+
+function autoTranslateDiscord(specs, toolbar = null) {
+  const { context } = load([]);
+  const rows = [], messages = [], calls = [];
+  const list = fakeElement();
+  const translator = Object.create(context.Translator.prototype);
+  let currentPath = '/channels/1/100';
+  context.window = { location: { get pathname() { return currentPath; } } };
+  context.document = {
+    createElement: tag => {
+      const el = fakeElement(tag.toUpperCase());
+      el.listeners = {};
+      el.addEventListener = (type, fn) => { el.listeners[type] = fn; };
+      return el;
+    },
+    querySelector: selector => {
+      if (selector.includes('toolbar_')) return toolbar;
+      return null;
+    },
+    querySelectorAll: selector => {
+      if (selector === '[id^="chat-messages-"]') return rows;
+      if (selector.includes('markup')) return messages;
+      return [];
+    }
+  };
+  function add(text, header = false, opts = {}) {
+    const row = fakeElement();
+    const numId = opts.numId ?? (rows.length + 1) * 10;
+    const authorName = opts.author || null;
+    const authorId = opts.authorId || null;
+    row.id = `chat-messages-100-${numId}`;
+    row.querySelector = selector => {
+      if (selector.includes('message-username-') && authorName) {
+        return { textContent: authorName, closest: () => null };
+      }
+      if (selector.includes('avatar_') && authorId) {
+        return { getAttribute: attr => attr === 'src' ? `https://cdn.discordapp.com/avatars/${authorId}/abc.png` : null, closest: () => null };
+      }
+      if (header && (selector.includes('groupStart') || selector.includes('message-username-'))) {
+        return authorName ? { textContent: authorName, closest: () => null } : {};
+      }
+      return null;
+    };
+    if (opts.prepend) {
+      list.insertBefore(row, list.children[0] || null);
+      rows.unshift(row);
+    } else {
+      list.insertBefore(row);
+      rows.push(row);
+    }
+    if (text !== null) {
+      const element = fakeElement();
+      element.id = `message-content-${numId}`;
+      element.textContent = text;
+      element.closest = () => row;
+      row.insertBefore(element);
+      if (opts.prepend) {
+        messages.unshift(element);
+      } else {
+        messages.push(element);
+      }
+      return element;
+    }
+  }
+  for (const [text, header, opts] of specs) add(text, header, opts);
+  Object.assign(translator, {
+    supportsAutoTranslate: true,
+    isActive: true, stateRevision: 0, context: { isInvalid: false },
+    currentChannelId: '100',
+    autoTranslateChannel: false,
+    autoTranslateChannelBaseline: null,
+    autoTranslateAuthors: new Map(),
+    autoTranslatedIds: new Set(),
+    channelAutoToggle: null,
+    messageGroups: new Map(), messageTranslations: new Map(),
+    translationCache: new Map(), processedMessages: new Set(),
+    TRANSLATION_CLASS: 'discord-translator-translation',
+    FLAG_CONTAINER_CLASS: 'discord-translator-flag-container',
+    FLAG_ICON_CLASS: 'discord-translator-flag-icon',
+    CHANNEL_TOGGLE_CLASS: 'discord-translator-channel-auto-toggle',
+    getMessageId: element => element.id,
+    shouldSkipMessage: () => false, isMessageBeingEdited: () => false,
+    isElementVisible: element => element.visible !== false,
+    extractCleanText: element => element.textContent,
+    createFlagIcon(element) {
+      const container = fakeElement();
+      container.firstElementChild = fakeElement('BUTTON');
+      element.parentElement.insertBefore(container);
+      return container;
+    },
+    translateText: async text => { calls.push(text); return `Translated: ${text}`; }
+  });
+  return {
+    translator, context, rows, messages, calls, add, toolbar,
+    setChannel: id => { currentPath = `/channels/1/${id}`; }
+  };
+}
+
+const flushMicrotasks = () => new Promise(resolve => setImmediate(resolve));
+
+test('double-click auto-translate tracks author, translates clicked group, skips older history, and toggles off', async () => {
+  const h = autoTranslateDiscord([
+    ['Alice old', true, { author: 'Alice', authorId: '111', numId: 100 }],
+    ['Bob old', true, { author: 'Bob', authorId: '222', numId: 200 }],
+    ['Alice clicked', true, { author: 'Alice', authorId: '111', numId: 300 }]
+  ]);
+  await h.translator.addGroupedFlagIcons(h.messages);
+  const aliceOldGroup = h.translator.messageGroups.get(h.rows[0]);
+  const bobOldGroup = h.translator.messageGroups.get(h.rows[1]);
+  const aliceClickedGroup = h.translator.messageGroups.get(h.rows[2]);
+
+  await h.translator.toggleAuthorAutoTranslate(aliceClickedGroup);
+  assert.equal(h.translator.autoTranslateAuthors.has('user:111'), true);
+  assert.deepEqual(h.calls, ['Alice clicked']);
+  assert.equal(aliceOldGroup.icon.classList.contains('auto-translate-active'), true);
+  assert.equal(aliceOldGroup.container.classList.contains('auto-translate-active'), true);
+  assert.equal(aliceClickedGroup.icon.classList.contains('auto-translate-active'), true);
+  assert.equal(bobOldGroup.icon.classList.contains('auto-translate-active'), false);
+  assert.match(aliceOldGroup.icon.title, /Auto-translating Alice/);
+  assert.match(bobOldGroup.icon.title, /Double-click to auto-translate Bob/);
+
+  // Older message from Alice (lower ID than baseline) loaded on scroll must not translate.
+  h.add('Alice history', true, { author: 'Alice', authorId: '111', numId: 50, prepend: true });
+  await h.translator.addGroupedFlagIcons(h.messages);
+  await flushMicrotasks();
+  assert.deepEqual(h.calls, ['Alice clicked']);
+
+  // New message from Bob must not translate; new messages from Alice (same & new group) must translate.
+  h.add('Bob new', true, { author: 'Bob', authorId: '222', numId: 400 });
+  h.add('Alice continuation', false, { numId: 350 });
+  await h.translator.addGroupedFlagIcons(h.messages);
+  await flushMicrotasks();
+  assert.deepEqual(h.calls, ['Alice clicked']);
+
+  h.add('Alice new group', true, { author: 'Alice', authorId: '111', numId: 500 });
+  await h.translator.addGroupedFlagIcons(h.messages);
+  await flushMicrotasks();
+  assert.deepEqual(h.calls, ['Alice clicked', 'Alice new group']);
+
+  // Double-clicking again turns off auto-translate for Alice.
+  await h.translator.toggleAuthorAutoTranslate(aliceClickedGroup);
+  assert.equal(h.translator.autoTranslateAuthors.has('user:111'), false);
+  assert.equal(aliceOldGroup.icon.classList.contains('auto-translate-active'), false);
+  h.add('Alice after off', true, { author: 'Alice', authorId: '111', numId: 600 });
+  await h.translator.addGroupedFlagIcons(h.messages);
+  await flushMicrotasks();
+  assert.deepEqual(h.calls, ['Alice clicked', 'Alice new group']);
+});
+
+test('channel Auto toggle injects once, ignores existing/older messages, queues new ones in-flight, and toggles off', async () => {
+  const toolbar = fakeElement();
+  const h = autoTranslateDiscord([
+    ['Existing Alice', true, { author: 'Alice', authorId: '111', numId: 100 }],
+    ['Existing Bob', true, { author: 'Bob', authorId: '222', numId: 200 }]
+  ], toolbar);
+
+  h.translator.ensureChannelAutoToggle();
+  h.translator.ensureChannelAutoToggle();
+  assert.equal(toolbar.children.length, 1);
+  const toggle = toolbar.children[0];
+  assert.equal(toggle.className, 'discord-translator-channel-auto-toggle');
+  assert.equal(toggle.getAttribute('aria-pressed'), 'false');
+
+  // Turn ON via click handler.
+  toggle.listeners.click({ preventDefault() {}, stopPropagation() {} });
+  assert.equal(h.translator.autoTranslateChannel, true);
+  assert.equal(toggle.classList.contains('active'), true);
+  assert.equal(toggle.getAttribute('aria-pressed'), 'true');
+  await h.translator.addGroupedFlagIcons(h.messages);
+  await flushMicrotasks();
+  assert.deepEqual(h.calls, []);
+
+  // Older history loaded on scroll is ignored.
+  h.add('Older message', true, { author: 'Carol', authorId: '333', numId: 50, prepend: true });
+  await h.translator.addGroupedFlagIcons(h.messages);
+  await flushMicrotasks();
+  assert.deepEqual(h.calls, []);
+
+  // New message starts translating; another message arriving in the same group while running gets queued.
+  let finishFirst;
+  h.translator.translateText = text => {
+    h.calls.push(text);
+    if (text === 'New 1') return new Promise(resolve => { finishFirst = resolve; });
+    return Promise.resolve(`Translated: ${text}`);
+  };
+  h.add('New 1', true, { author: 'Carol', authorId: '333', numId: 300 });
+  await h.translator.addGroupedFlagIcons(h.messages);
+  assert.deepEqual(h.calls, ['New 1']);
+
+  h.add('New 2', false, { numId: 301 });
+  await h.translator.addGroupedFlagIcons(h.messages);
+  finishFirst('Translated: New 1');
+  await flushMicrotasks();
+  await flushMicrotasks();
+  assert.deepEqual(h.calls, ['New 1', 'New 2']);
+
+  // Turn OFF via click handler.
+  toggle.listeners.click({ preventDefault() {}, stopPropagation() {} });
+  assert.equal(h.translator.autoTranslateChannel, false);
+  assert.equal(toggle.classList.contains('active'), false);
+  h.add('After off', true, { author: 'Dave', authorId: '444', numId: 400 });
+  await h.translator.addGroupedFlagIcons(h.messages);
+  await flushMicrotasks();
+  assert.deepEqual(h.calls, ['New 1', 'New 2']);
+});
+
+test('channel change and disabling translator reset both auto-translate modes', async () => {
+  const toolbar = fakeElement();
+  const h = autoTranslateDiscord([
+    ['Alice msg', true, { author: 'Alice', authorId: '111', numId: 100 }]
+  ], toolbar);
+  h.translator.ensureChannelAutoToggle();
+  await h.translator.addGroupedFlagIcons(h.messages);
+  const group = h.translator.messageGroups.get(h.rows[0]);
+
+  h.translator.toggleChannelAutoTranslate();
+  await h.translator.toggleAuthorAutoTranslate(group);
+  assert.equal(h.translator.autoTranslateChannel, true);
+  assert.equal(h.translator.autoTranslateAuthors.size, 1);
+
+  h.setChannel('200');
+  assert.equal(h.translator.checkChannelChange(), true);
+  assert.equal(h.translator.autoTranslateChannel, false);
+  assert.equal(h.translator.autoTranslateAuthors.size, 0);
+  assert.equal(h.translator.channelAutoToggle, null);
+
+  // Re-enable and verify setActive(false) also resets.
+  h.translator.ensureChannelAutoToggle();
+  h.translator.toggleChannelAutoTranslate();
+  h.translator.autoTranslateAuthors.set('user:111', { label: 'Alice', maxNumericId: 100n, seenIds: new Set() });
+  h.translator.stopProcessing = () => {};
+  h.translator.setActive(false);
+  assert.equal(h.translator.autoTranslateChannel, false);
+  assert.equal(h.translator.autoTranslateAuthors.size, 0);
+  assert.equal(h.translator.channelAutoToggle, null);
+});
+
+test('ElementTranslator disables auto-translate and keeps channel toolbar untouched', () => {
+  const { context } = load([]);
+  let queried = false;
+  context.document = {
+    getElementById: () => ({}),
+    head: { appendChild() {} },
+    querySelector: () => { queried = true; return fakeElement(); }
+  };
+  const translator = new context.ElementTranslator({ isInvalid: false, onInvalidated() {} });
+  assert.equal(translator.supportsAutoTranslate, false);
+  translator.ensureChannelAutoToggle();
+  assert.equal(queried, false);
+  assert.equal(translator.channelAutoToggle, null);
+});

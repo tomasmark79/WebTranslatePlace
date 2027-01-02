@@ -31,6 +31,7 @@ const CONFIG = {
 
   // Translation settings
   UPDATE_DEBOUNCE_MS: 150,            // Coalesce message/scroll changes
+  DBLCLICK_DELAY_MS: 220,             // Distinguish single-click from double-click on Discord icons
   MAX_CACHE_ENTRIES: 200,             // Bound retained translations per tab
   TRANSLATION_API_URL: 'http://127.0.0.1:5001', // Default; overridden by extension settings
   TRANSLATION_TIMEOUT_MS: 15 * 60 * 1000, // Total timeout including queue time
@@ -235,6 +236,13 @@ class DiscordTranslator {
     this.TRANSLATION_CLASS = 'discord-translator-translation';
     this.FLAG_ICON_CLASS = 'discord-translator-flag-icon';
     this.FLAG_CONTAINER_CLASS = 'discord-translator-flag-container';
+    this.CHANNEL_TOGGLE_CLASS = 'discord-translator-channel-auto-toggle';
+    this.supportsAutoTranslate = true;
+    this.autoTranslateChannel = false;
+    this.autoTranslateChannelBaseline = null;
+    this.autoTranslateAuthors = new Map(); // authorId -> { label, maxNumericId, seenIds }
+    this.autoTranslatedIds = new Set();
+    this.channelAutoToggle = null;
     this.currentChannelId = null; // Track current channel
     this.isTranslating = false; // Flag to prevent multiple concurrent translations
     this.isActive = true; // Translator automatically active for Discord
@@ -363,6 +371,54 @@ class DiscordTranslator {
         pointer-events: none;
       }
 
+      .${this.FLAG_CONTAINER_CLASS}.auto-translate-active {
+        opacity: 1;
+      }
+
+      .${this.FLAG_ICON_CLASS}.auto-translate-active {
+        color: #23a55a;
+        box-shadow: inset 0 0 0 1.5px rgba(35, 165, 90, 0.75);
+        background: rgba(35, 165, 90, 0.14);
+      }
+
+      .${this.CHANNEL_TOGGLE_CLASS} {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        height: 24px;
+        padding: 0 8px;
+        margin-right: 4px;
+        gap: 4px;
+        border-radius: 4px;
+        border: 1px solid transparent;
+        background: transparent;
+        color: var(--interactive-normal, #b5bac1);
+        font-size: 12px;
+        font-weight: 600;
+        cursor: pointer;
+        user-select: none;
+        white-space: nowrap;
+        flex: 0 0 auto;
+        transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+      }
+
+      .${this.CHANNEL_TOGGLE_CLASS}:hover {
+        background: rgba(35, 151, 255, 0.15);
+        color: var(--interactive-hover, #dbdee1);
+      }
+
+      .${this.CHANNEL_TOGGLE_CLASS}.active {
+        color: #23a55a;
+        background: rgba(35, 165, 90, 0.16);
+        border-color: rgba(35, 165, 90, 0.45);
+      }
+
+      .${this.CHANNEL_TOGGLE_CLASS} svg {
+        width: 15px;
+        height: 15px;
+        flex: 0 0 auto;
+      }
+
       @media (prefers-reduced-motion: reduce) {
         .${this.FLAG_ICON_CLASS}.translating { animation: none; }
       }
@@ -457,6 +513,7 @@ class DiscordTranslator {
       this.startProcessing();
     } else {
       this.stopProcessing();
+      this.resetAutoTranslate();
       this.cleanupTranslations();
       this.processedMessages.clear();
       document.querySelectorAll(`[${this.PROCESSED_ATTRIBUTE}]`).forEach(element => {
@@ -500,7 +557,8 @@ class DiscordTranslator {
 
   mutationTouchesMessages(record) {
     const selector = this.mutationSelector || '[class*="markup"], [id^="chat-messages-"], [id^="message-content-"]';
-    const ownSelector = `.${this.FLAG_CONTAINER_CLASS}, .${this.TRANSLATION_CLASS}`;
+    const ownSelector = [this.FLAG_CONTAINER_CLASS, this.TRANSLATION_CLASS, this.CHANNEL_TOGGLE_CLASS]
+      .filter(Boolean).map(cls => `.${cls}`).join(', ');
     const element = record.target.nodeType === 1 ? record.target : record.target.parentElement;
     if (element?.closest(ownSelector)) return false;
     if (record.type !== 'childList') return !!element?.closest(selector);
@@ -640,6 +698,7 @@ class DiscordTranslator {
       logger.log(`📺 Channel changed: ${this.currentChannelId || 'none'} → ${newChannelId}`);
 
       // Discord may reuse the original nodes when returning to a channel.
+      this.resetAutoTranslate();
       this.cleanupTranslations();
       // Clear processed messages (but keep translation cache for speed)
       this.processedMessages.clear();
@@ -718,6 +777,8 @@ class DiscordTranslator {
         group.icon.translationGroup = group;
         this.messageGroups.set(key, group);
       }
+      group.key = key;
+      group.author = this.supportsAutoTranslate ? this.getGroupAuthor(key) : null;
       group.messages = messages;
       group.translatable = translatable;
       if (anchor && (group.container.parentElement !== anchor.parentElement || !group.container.isConnected)) {
@@ -731,6 +792,167 @@ class DiscordTranslator {
         }
       }
       this.refreshGroupIcon(group);
+    }
+    this.autoTranslateNewMessages();
+  }
+
+  extractNumericMessageId(messageId) {
+    const match = String(messageId || '').match(/(\d+)$/);
+    return match ? BigInt(match[1]) : null;
+  }
+
+  captureAutoTranslateBaseline(allMessages) {
+    const messages = allMessages || document.querySelectorAll(this.messageSelector ||
+      `[class*="markup"]:not(.${this.TRANSLATION_CLASS})`
+    );
+    const seenIds = new Set();
+    let maxNumericId = null;
+    for (const element of messages) {
+      if (this.shouldSkipMessage(element) || !element.textContent?.trim()) continue;
+      const id = this.getMessageId(element);
+      seenIds.add(id);
+      const num = this.extractNumericMessageId(id);
+      if (num !== null && (maxNumericId === null || num > maxNumericId)) {
+        maxNumericId = num;
+      }
+    }
+    return { maxNumericId, seenIds };
+  }
+
+  isMessageAfterBaseline(messageId, baseline) {
+    if (!baseline || baseline.seenIds.has(messageId)) return false;
+    const num = this.extractNumericMessageId(messageId);
+    if (num !== null && baseline.maxNumericId !== null) {
+      return num > baseline.maxNumericId;
+    }
+    return true;
+  }
+
+  getGroupAuthor(row) {
+    if (!row?.querySelector) return null;
+    const isIgnored = el => !!(el?.closest?.('[class*="repliedMessage"], [class*="embed"]'));
+    const usernameEl = row.querySelector('[id^="message-username-"], [class*="username_"]');
+    const label = usernameEl && !isIgnored(usernameEl) ? (usernameEl.textContent?.trim() || '') : '';
+    const avatarEl = row.querySelector('img[class^="avatar_"], img[class*=" avatar_"]');
+    const avatarSrc = avatarEl && !isIgnored(avatarEl) ? (avatarEl.getAttribute?.('src') || avatarEl.src || '') : '';
+    const userMatch = String(avatarSrc).match(/\/(?:avatars|users)\/(\d+)\//);
+    const id = userMatch ? `user:${userMatch[1]}` : (label ? `name:${label.toLowerCase()}` : null);
+    if (!id) return null;
+    return { id, label: label || 'this author' };
+  }
+
+  findChannelToolbar() {
+    return document.querySelector?.('section[class*="title_"] [class*="toolbar_"], [class*="title_"] [class*="toolbar_"], [class*="toolbar_"]') || null;
+  }
+
+  ensureChannelAutoToggle() {
+    if (!this.supportsAutoTranslate || !this.isActive || this.context?.isInvalid) {
+      this.removeChannelAutoToggle();
+      return;
+    }
+    const toolbar = this.findChannelToolbar();
+    if (!toolbar) return;
+    if (!this.channelAutoToggle) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = this.CHANNEL_TOGGLE_CLASS;
+      button.innerHTML = `<svg viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg" fill="currentColor" aria-hidden="true"><path opacity="0.6" d="M12.87 15.07l-2.54-2.51.03-.03A17.52 17.52 0 0 0 14.07 6H17V4h-7V2H8v2H1v2h11.17C11.5 7.92 10.44 9.75 9 11.35 8.07 10.32 7.3 9.19 6.69 8h-2c.73 1.63 1.73 3.17 2.98 4.56l-5.09 5.02L4 19l5-5 3.11 3.11.76-2.04zM18.5 10h-2L12 22h2l1.12-3h4.75L21 22h2l-4.5-12zm-2.62 7l1.62-4.33L19.12 17h-3.24z"/></svg><span>Auto</span>`;
+      button.addEventListener('click', (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        this.toggleChannelAutoTranslate();
+      });
+      this.channelAutoToggle = button;
+    }
+    if (this.channelAutoToggle.parentElement !== toolbar || !this.channelAutoToggle.isConnected) {
+      toolbar.insertBefore(this.channelAutoToggle, toolbar.firstChild);
+    }
+    this.refreshChannelAutoToggle();
+  }
+
+  refreshChannelAutoToggle() {
+    if (!this.channelAutoToggle) return;
+    const active = !!this.autoTranslateChannel;
+    this.channelAutoToggle.classList.toggle('active', active);
+    this.channelAutoToggle.setAttribute('aria-pressed', String(active));
+    const label = active
+      ? 'Auto-translate new messages in this channel (ON)'
+      : 'Auto-translate new messages in this channel (OFF)';
+    this.channelAutoToggle.title = label;
+    this.channelAutoToggle.setAttribute('aria-label', label);
+  }
+
+  removeChannelAutoToggle() {
+    this.channelAutoToggle?.remove?.();
+    this.channelAutoToggle = null;
+  }
+
+  toggleChannelAutoTranslate() {
+    if (!this.supportsAutoTranslate || !this.isActive || this.context?.isInvalid) return;
+    this.autoTranslateChannel = !this.autoTranslateChannel;
+    this.autoTranslateChannelBaseline = this.autoTranslateChannel
+      ? this.captureAutoTranslateBaseline()
+      : null;
+    this.refreshChannelAutoToggle();
+  }
+
+  async toggleAuthorAutoTranslate(group) {
+    if (!this.supportsAutoTranslate || !this.isActive || this.context?.isInvalid || !group) return;
+    const author = group.author || this.getGroupAuthor(group.key);
+    if (!author) return;
+    const authors = (this.autoTranslateAuthors ??= new Map());
+    if (authors.has(author.id)) {
+      authors.delete(author.id);
+      this.refreshAllGroupIcons();
+      return;
+    }
+    const baseline = this.captureAutoTranslateBaseline();
+    authors.set(author.id, { label: author.label, ...baseline });
+    this.refreshAllGroupIcons();
+    await this.translateMessageGroup(group, { auto: true, showIfTranslated: true });
+  }
+
+  resetAutoTranslate() {
+    this.autoTranslateChannel = false;
+    this.autoTranslateChannelBaseline = null;
+    this.autoTranslateAuthors?.clear();
+    this.autoTranslatedIds?.clear();
+    this.refreshChannelAutoToggle();
+    this.refreshAllGroupIcons();
+  }
+
+  refreshAllGroupIcons() {
+    for (const group of this.messageGroups?.values() || []) {
+      this.refreshGroupIcon(group);
+    }
+  }
+
+  autoTranslateNewMessages() {
+    if (!this.supportsAutoTranslate || !this.isActive || this.context?.isInvalid) return;
+    const hasChannel = !!(this.autoTranslateChannel && this.autoTranslateChannelBaseline);
+    const hasAuthors = (this.autoTranslateAuthors?.size || 0) > 0;
+    if (!hasChannel && !hasAuthors) return;
+    const attempted = (this.autoTranslatedIds ??= new Set());
+    for (const group of this.messageGroups.values()) {
+      const authorBaseline = group.author ? this.autoTranslateAuthors?.get(group.author.id) : null;
+      if (!hasChannel && !authorBaseline) continue;
+      const newIds = [];
+      for (const element of group.messages) {
+        if (!group.translatable?.has(element)) continue;
+        const id = this.getMessageId(element);
+        if (this.messageTranslations.has(id) || attempted.has(id)) continue;
+        const isNew =
+          (hasChannel && this.isMessageAfterBaseline(id, this.autoTranslateChannelBaseline)) ||
+          (authorBaseline && this.isMessageAfterBaseline(id, authorBaseline));
+        if (isNew) {
+          attempted.add(id);
+          newIds.push(id);
+        }
+      }
+      if (newIds.length) {
+        void this.translateMessageGroup(group, { auto: true, messageIds: new Set(newIds) })
+          .catch(error => logger.error('Auto-translation failed:', error));
+      }
     }
   }
 
@@ -755,22 +977,62 @@ class DiscordTranslator {
   refreshGroupIcon(group) {
     const complete = group.messages.every(element =>
       this.messageTranslations.get(this.getMessageId(element))?.complete || !group.translatable.has(element));
+    const authorAuto = !!(this.supportsAutoTranslate && group.author && this.autoTranslateAuthors?.has(group.author.id));
     this.setFlagStatus(group.icon, group.running ? 'loading' : group.error ? 'error' : complete ? 'done' : 'idle');
     group.icon.classList.toggle('translated', group.showingTranslation && complete);
-    group.icon.title = group.running ? 'Translating messages… Click to toggle originals' :
+    group.icon.classList.toggle('auto-translate-active', authorAuto);
+    group.container?.classList?.toggle('auto-translate-active', authorAuto);
+    const baseTitle = group.running ? 'Translating messages… Click to toggle originals' :
       group.error ? 'Some messages failed. Click to retry.' :
       !complete ? 'Translate messages in this group' :
       group.showingTranslation ? 'Show originals' : 'Show translations';
+    group.icon.title = (this.supportsAutoTranslate && group.author)
+      ? (authorAuto
+        ? `${baseTitle} (Auto-translating ${group.author.label} — double-click to turn off)`
+        : `${baseTitle} (Double-click to auto-translate ${group.author.label})`)
+      : baseTitle;
     group.icon.setAttribute('aria-label', group.icon.title);
     group.icon.setAttribute('aria-pressed', String(group.showingTranslation &&
       group.messages.some(element => this.messageTranslations.has(this.getMessageId(element)))));
   }
 
-  async translateMessageGroup(group) {
+  async translateMessageGroup(group, options = {}) {
     if (!this.isActive || this.context.isInvalid) return;
-    const pending = group.messages.filter(element =>
-      !this.messageTranslations.get(this.getMessageId(element))?.complete && group.translatable.has(element));
-    if (group.running || !pending.length) {
+    const isAuto = options.auto === true;
+    const targetIds = options.messageIds || null;
+    if (group.running) {
+      if (isAuto) {
+        if (targetIds) {
+          group.queuedAutoIds ??= new Set();
+          for (const id of targetIds) group.queuedAutoIds.add(id);
+        }
+        return;
+      }
+      group.showingTranslation = !group.showingTranslation;
+      for (const element of group.messages) {
+        const state = this.messageTranslations.get(this.getMessageId(element));
+        if (state && !this.isMessageBeingEdited(element)) this.setTranslationVisible(state, group.showingTranslation);
+      }
+      this.refreshGroupIcon(group);
+      return;
+    }
+    const pending = group.messages.filter(element => {
+      const id = this.getMessageId(element);
+      return !this.messageTranslations.get(id)?.complete && group.translatable.has(element) &&
+        (!targetIds || targetIds.has(id));
+    });
+    if (!pending.length) {
+      if (isAuto) {
+        if (options.showIfTranslated && !group.showingTranslation) {
+          group.showingTranslation = true;
+          for (const element of group.messages) {
+            const state = this.messageTranslations.get(this.getMessageId(element));
+            if (state && !this.isMessageBeingEdited(element)) this.setTranslationVisible(state, true);
+          }
+          this.refreshGroupIcon(group);
+        }
+        return;
+      }
       group.showingTranslation = !group.showingTranslation;
       for (const element of group.messages) {
         const state = this.messageTranslations.get(this.getMessageId(element));
@@ -789,15 +1051,27 @@ class DiscordTranslator {
     const revision = this.stateRevision;
     this.refreshGroupIcon(group);
     try {
-      for (const element of pending) {
+      let queue = pending;
+      while (queue.length) {
+        for (const element of queue) {
+          if (!this.isActive || this.context.isInvalid || revision !== this.stateRevision ||
+              !group.container.isConnected) break;
+          if (!element.isConnected || this.isMessageBeingEdited(element)) continue;
+          await this.translateSingleMessage(element, this.getMessageId(element), group.icon, true);
+          if (!this.messageTranslations.get(this.getMessageId(element))?.complete) group.error = true;
+          this.refreshGroupIcon(group);
+        }
         if (!this.isActive || this.context.isInvalid || revision !== this.stateRevision ||
-            !group.container.isConnected) break;
-        if (!element.isConnected || this.isMessageBeingEdited(element)) continue;
-        await this.translateSingleMessage(element, this.getMessageId(element), group.icon, true);
-        if (!this.messageTranslations.get(this.getMessageId(element))?.complete) group.error = true;
-        this.refreshGroupIcon(group);
+            !group.container.isConnected || !group.queuedAutoIds?.size) break;
+        const nextIds = new Set(group.queuedAutoIds);
+        group.queuedAutoIds.clear();
+        queue = group.messages.filter(element => {
+          const id = this.getMessageId(element);
+          return nextIds.has(id) && !this.messageTranslations.get(id)?.complete && group.translatable.has(element);
+        });
       }
     } finally {
+      group.queuedAutoIds?.clear();
       group.running = false;
       this.refreshGroupIcon(group);
     }
@@ -931,15 +1205,37 @@ class DiscordTranslator {
     
     this.setFlagStatus(flagIcon, 'idle');
     
-    // Add click handler
-    flagIcon.addEventListener('click', (event) => {
-      event.preventDefault();
-      event.stopPropagation();
+    // Add click / double-click handlers
+    let clickTimer = null;
+    const runSingleClick = () => {
       if (flagIcon.translationGroup) {
         void this.translateMessageGroup(flagIcon.translationGroup);
       } else {
         void this.translateSingleMessage(messageElement, messageId, flagIcon);
       }
+    };
+    flagIcon.addEventListener('click', (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      if (!this.supportsAutoTranslate || !flagIcon.translationGroup || event.detail === 0) {
+        runSingleClick();
+      } else if (event.detail === 1) {
+        if (clickTimer !== null) clearTimeout(clickTimer);
+        clickTimer = setTimeout(() => {
+          clickTimer = null;
+          runSingleClick();
+        }, CONFIG.DBLCLICK_DELAY_MS);
+      }
+    });
+    flagIcon.addEventListener('dblclick', (event) => {
+      if (!this.supportsAutoTranslate || !flagIcon.translationGroup) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (clickTimer !== null) {
+        clearTimeout(clickTimer);
+        clickTimer = null;
+      }
+      void this.toggleAuthorAutoTranslate(flagIcon.translationGroup);
     });
     
     flagContainer.appendChild(flagIcon);
@@ -1181,7 +1477,11 @@ class DiscordTranslator {
     }
     this.messageTranslations.clear();
     this.messageGroups?.clear();
+    this.removeChannelAutoToggle?.();
     document.querySelectorAll(`.${this.FLAG_CONTAINER_CLASS}`).forEach(icon => icon.remove());
+    if (this.CHANNEL_TOGGLE_CLASS) {
+      document.querySelectorAll(`.${this.CHANNEL_TOGGLE_CLASS}`).forEach(el => el.remove());
+    }
   }
 
   reconcileTranslations() {
@@ -1225,6 +1525,7 @@ class DiscordTranslator {
     if (channelChanged) {
       logger.log('🔄 Channel changed, will process all messages in new channel');
     }
+    this.ensureChannelAutoToggle();
     this.reconcileTranslations();
 
     // Use the best selector that finds message content reliably
@@ -1251,6 +1552,7 @@ class DiscordTranslator {
 class ElementTranslator extends DiscordTranslator {
   constructor(context) {
     super(context);
+    this.supportsAutoTranslate = false;
     this.rowSelector = '.mx_EventTile, [data-testid="event-tile"]';
     this.senderSelector = '.mx_EventTile_sender, [data-testid="event-tile-slot-sender"]';
     this.messageSelector = `.mx_MTextBody:not(.${this.TRANSLATION_CLASS})`;

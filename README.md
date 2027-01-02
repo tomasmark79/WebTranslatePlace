@@ -105,6 +105,12 @@ For the additional Discord feature, click a translation icon to translate its
 message block; click again to toggle originals. Each message keeps its original
 text while translating and displays the completed translation in one step, avoiding
 layout shifts as words arrive. Selection translation also works in Discord's composer.
+Double-click a translation icon to toggle automatic translation of new messages
+from that author in the current channel (the clicked block is translated right away,
+and multiple authors can be active at once). Use the **Auto** toggle in Discord's
+channel toolbar to automatically translate all new messages in the current channel.
+Both modes leave older messages untouched and turn off automatically when you
+switch channels or disable translation.
 You can also click the message author's avatar to start translating the block.
 Subsequent avatar clicks use Discord's normal profile action; the translation icon
 remains available for toggling originals and retrying failed translations.

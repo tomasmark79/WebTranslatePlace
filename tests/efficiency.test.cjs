@@ -39,6 +39,7 @@ function scheduler() {
     processingTimer: null, processingDirty: false, isTranslating: false,
     FLAG_CONTAINER_CLASS: 'discord-translator-flag-container',
     TRANSLATION_CLASS: 'discord-translator-translation',
+    CHANNEL_TOGGLE_CLASS: 'discord-translator-channel-auto-toggle',
     translationCache: new Map(), processMessageBatch: async () => { scans++; }
   });
   translator.onPageChange = () => translator.scheduleProcessing();
