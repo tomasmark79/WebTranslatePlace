@@ -240,6 +240,7 @@ class DiscordTranslator {
     this.supportsAutoTranslate = true;
     this.autoTranslateChannel = false;
     this.autoTranslateChannelBaseline = null;
+    this.autoTranslateChannels = new Set(); // persisted channelIds with Auto enabled
     this.autoTranslateAuthors = new Map(); // authorId -> { label, maxNumericId, seenIds }
     this.autoTranslatedIds = new Set();
     this.channelAutoToggle = null;
@@ -469,6 +470,10 @@ class DiscordTranslator {
         this.applyStoredAutoTranslateAuthors(changes.discordAutoTranslateAuthors.newValue, true);
         this.refreshAllGroupIcons();
       }
+      if (area === 'local' && changes.discordAutoTranslateChannels &&
+          this.supportsAutoTranslate && !this.context?.isInvalid) {
+        this.applyStoredAutoTranslateChannels(changes.discordAutoTranslateChannels.newValue, true);
+      }
     };
     extensionApi.storage?.onChanged?.addListener(onSettingsChanged);
     this.context?.onInvalidated?.(() => {
@@ -494,11 +499,18 @@ class DiscordTranslator {
     }
 
     try {
-      const stored = await extensionApi.storage.local.get(['translatorActive', 'discordAutoTranslateAuthors']);
+      const stored = await extensionApi.storage.local.get([
+        'translatorActive',
+        'discordAutoTranslateAuthors',
+        'discordAutoTranslateChannels'
+      ]);
       if (revision !== this.stateRevision) return;
       this.isActive = stored?.translatorActive !== false;
       if (this.supportsAutoTranslate && stored?.discordAutoTranslateAuthors) {
         this.applyStoredAutoTranslateAuthors(stored.discordAutoTranslateAuthors, false);
+      }
+      if (this.supportsAutoTranslate && stored?.discordAutoTranslateChannels) {
+        this.applyStoredAutoTranslateChannels(stored.discordAutoTranslateChannels, false);
       }
       logger.log(`📊 Current state: ${this.isActive ? 'ON' : 'OFF'}`);
     } catch (error) {
@@ -518,6 +530,10 @@ class DiscordTranslator {
     logger.log(`🔄 Translator ${isActive ? 'activated' : 'deactivated'}`);
 
     if (isActive) {
+      if (this.currentChannelId && this.autoTranslateChannels?.has(this.currentChannelId)) {
+        this.autoTranslateChannel = true;
+        this.autoTranslateChannelBaseline = null;
+      }
       this.startProcessing();
     } else {
       this.stopProcessing();
@@ -710,6 +726,7 @@ class DiscordTranslator {
       logger.log(`📺 Channel changed: ${this.currentChannelId || 'none'} → ${newChannelId}`);
 
       // Discord may reuse the original nodes when returning to a channel.
+      this.currentChannelId = newChannelId;
       this.resetAutoTranslate();
       this.cleanupTranslations();
       // Clear processed messages (but keep translation cache for speed)
@@ -717,7 +734,6 @@ class DiscordTranslator {
 
       logger.log(`🗑️ Cleared processed messages (${this.translationCache.size} translations in cache)`);
 
-      this.currentChannelId = newChannelId;
       return true; // Channel changed
     }
 
@@ -903,13 +919,56 @@ class DiscordTranslator {
     this.channelAutoToggle = null;
   }
 
+  applyStoredAutoTranslateChannels(storedList, syncCurrent = false) {
+    if (!this.supportsAutoTranslate) return;
+    const channels = (this.autoTranslateChannels ??= new Set());
+    channels.clear();
+    if (Array.isArray(storedList)) {
+      for (const id of storedList) {
+        if (typeof id === 'string' && id && id !== 'unknown-channel') {
+          channels.add(id);
+        }
+      }
+    }
+    if (syncCurrent) {
+      const channelId = this.currentChannelId || this.getCurrentChannelId();
+      const shouldBeActive = Boolean(this.isActive && channelId && channels.has(channelId));
+      if (shouldBeActive && !this.autoTranslateChannel) {
+        this.autoTranslateChannel = true;
+        this.autoTranslateChannelBaseline = this.captureAutoTranslateBaseline();
+      } else if (!shouldBeActive && this.autoTranslateChannel) {
+        this.autoTranslateChannel = false;
+        this.autoTranslateChannelBaseline = null;
+      }
+      this.refreshChannelAutoToggle();
+    }
+  }
+
+  async saveAutoTranslateChannels() {
+    if (!this.supportsAutoTranslate || !extensionApi?.storage?.local?.set) return;
+    try {
+      await extensionApi.storage.local.set({
+        discordAutoTranslateChannels: [...(this.autoTranslateChannels || [])]
+      });
+    } catch (error) {
+      logger.error('Error saving auto-translate channels:', error);
+    }
+  }
+
   toggleChannelAutoTranslate() {
     if (!this.supportsAutoTranslate || !this.isActive || this.context?.isInvalid) return;
+    const channelId = this.currentChannelId || this.getCurrentChannelId();
+    const channels = (this.autoTranslateChannels ??= new Set());
     this.autoTranslateChannel = !this.autoTranslateChannel;
-    this.autoTranslateChannelBaseline = this.autoTranslateChannel
-      ? this.captureAutoTranslateBaseline()
-      : null;
+    if (this.autoTranslateChannel) {
+      if (channelId && channelId !== 'unknown-channel') channels.add(channelId);
+      this.autoTranslateChannelBaseline = this.captureAutoTranslateBaseline();
+    } else {
+      if (channelId) channels.delete(channelId);
+      this.autoTranslateChannelBaseline = null;
+    }
     this.refreshChannelAutoToggle();
+    void this.saveAutoTranslateChannels();
   }
 
   applyStoredAutoTranslateAuthors(storedMap, captureNewBaseline = false) {
@@ -968,7 +1027,9 @@ class DiscordTranslator {
   }
 
   resetAutoTranslate() {
-    this.autoTranslateChannel = false;
+    this.autoTranslateChannel = Boolean(
+      this.isActive && this.currentChannelId && this.autoTranslateChannels?.has(this.currentChannelId)
+    );
     this.autoTranslateChannelBaseline = null;
     this.autoTranslatedIds?.clear();
     // Keep persisted authors across channel switches and disables, but reset their per-channel baselines.
@@ -988,6 +1049,9 @@ class DiscordTranslator {
 
   autoTranslateNewMessages(allMessages) {
     if (!this.supportsAutoTranslate || !this.isActive || this.context?.isInvalid) return;
+    if (this.autoTranslateChannel && !this.autoTranslateChannelBaseline) {
+      this.autoTranslateChannelBaseline = this.captureAutoTranslateBaseline(allMessages);
+    }
     const hasChannel = !!(this.autoTranslateChannel && this.autoTranslateChannelBaseline);
     const hasAuthors = (this.autoTranslateAuthors?.size || 0) > 0;
     if (!hasChannel && !hasAuthors) return;
@@ -1866,6 +1930,7 @@ class DiscordTranslator {
     logger.log('Found messages:', allMessages.length);
 
     if (allMessages.length === 0) {
+      this.autoTranslateNewMessages([]);
       logger.debug('No messages found, will retry in next cycle');
       return;
     }

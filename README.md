@@ -117,9 +117,10 @@ Double-click a translation icon to toggle automatic translation of new messages
 from that author (the clicked block is translated right away, and multiple authors
 can be active at once). Selected authors are saved locally and remembered across
 channel switches and Discord reloads, translating only newly arriving messages and
-never older history. Use the **Auto** toggle in Discord's channel toolbar to
-automatically translate all new messages in the current channel; this channel-wide
-toggle turns off automatically when you switch channels or disable translation.
+never older history. Use the **Auto** toggle in Discord's channel toolbar to automatically translate
+all new messages in the current channel; this toggle is remembered per channel
+across channel switches and Discord reloads (always translating only newly
+arriving messages, never older history).
 You can also click the message author's avatar to start translating the block.
 Subsequent avatar clicks use Discord's normal profile action; the translation icon
 remains available for toggling originals and retrying failed translations.

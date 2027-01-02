@@ -861,6 +861,7 @@ function autoTranslateDiscord(specs, toolbar = null) {
     currentChannelId: '100',
     autoTranslateChannel: false,
     autoTranslateChannelBaseline: null,
+    autoTranslateChannels: new Set(),
     autoTranslateAuthors: new Map(),
     autoTranslatedIds: new Set(),
     channelAutoToggle: null,
@@ -996,7 +997,7 @@ test('channel Auto toggle injects once, ignores existing/older messages, queues 
   assert.deepEqual(h.calls, ['New 1', 'New 2']);
 });
 
-test('channel change and disabling translator reset channel Auto while keeping persisted authors with fresh baselines', async () => {
+test('channel change restores per-channel Auto and keeps persisted authors with fresh baselines', async () => {
   const toolbar = fakeElement();
   const h = autoTranslateDiscord([
     ['Alice msg', true, { author: 'Alice', authorId: '111', numId: 100 }]
@@ -1008,10 +1009,11 @@ test('channel change and disabling translator reset channel Auto while keeping p
   h.translator.toggleChannelAutoTranslate();
   await h.translator.toggleAuthorAutoTranslate(group);
   assert.equal(h.translator.autoTranslateChannel, true);
+  assert.equal(h.translator.autoTranslateChannels.has('100'), true);
   assert.equal(h.translator.autoTranslateAuthors.size, 1);
   assert.deepEqual(h.calls, ['Alice msg']);
 
-  // Switching channel resets channel toggle but preserves Alice with a cleared baseline.
+  // Switching to channel 200 turns channel Auto off (not enabled for 200) and clears Alice's baseline.
   h.setChannel('200');
   assert.equal(h.translator.checkChannelChange(), true);
   assert.equal(h.translator.autoTranslateChannel, false);
@@ -1019,7 +1021,7 @@ test('channel change and disabling translator reset channel Auto while keeping p
   assert.equal(h.translator.autoTranslateAuthors.has('user:111'), true);
   assert.equal(h.translator.autoTranslateAuthors.get('user:111').seenIds, null);
 
-  // In the new channel, Alice's existing message is not translated, only new ones are.
+  // In channel 200, Alice's existing message is not translated, only new ones are.
   h.messages.length = 0;
   h.rows.length = 0;
   h.add('Alice existing in ch2', true, { author: 'Alice', authorId: '111', numId: 500 });
@@ -1033,15 +1035,95 @@ test('channel change and disabling translator reset channel Auto while keeping p
   await flushMicrotasks();
   assert.deepEqual(h.calls, ['Alice msg', 'Alice new in ch2']);
 
-  // Disabling translator also resets channel Auto while preserving persisted authors.
-  h.translator.ensureChannelAutoToggle();
-  h.translator.toggleChannelAutoTranslate();
+  // Returning to channel 100 automatically restores channel Auto with a fresh baseline.
+  h.setChannel('100');
+  assert.equal(h.translator.checkChannelChange(), true);
+  assert.equal(h.translator.autoTranslateChannel, true);
+  assert.equal(h.translator.autoTranslateChannelBaseline, null);
+  h.messages.length = 0;
+  h.rows.length = 0;
+  h.add('Bob existing in ch1', true, { author: 'Bob', authorId: '222', numId: 600 });
+  await h.translator.addGroupedFlagIcons(h.messages);
+  await flushMicrotasks();
+  assert.deepEqual(h.calls, ['Alice msg', 'Alice new in ch2']);
+  assert.equal(h.translator.autoTranslateChannelBaseline.maxNumericId, 600n);
+
+  h.add('Bob new in ch1', true, { author: 'Bob', authorId: '222', numId: 601 });
+  await h.translator.addGroupedFlagIcons(h.messages);
+  await flushMicrotasks();
+  assert.deepEqual(h.calls, ['Alice msg', 'Alice new in ch2', 'Bob new in ch1']);
+
+  // Disabling translator pauses active translation while preserving persisted channels and authors.
   h.translator.stopProcessing = () => {};
   h.translator.setActive(false);
   assert.equal(h.translator.autoTranslateChannel, false);
-  assert.equal(h.translator.channelAutoToggle, null);
+  assert.equal(h.translator.autoTranslateChannels.has('100'), true);
   assert.equal(h.translator.autoTranslateAuthors.has('user:111'), true);
   assert.equal(h.translator.autoTranslateAuthors.get('user:111').seenIds, null);
+});
+
+test('persisted per-channel Auto toggle survives Discord reload via storage.local', async () => {
+  const stored = {};
+  const toolbar = fakeElement();
+  const h = autoTranslateDiscord([
+    ['Existing msg', true, { author: 'Bob', authorId: '222', numId: 100 }]
+  ], toolbar);
+  Object.assign(h.context[apiNamespace], {
+    runtime: { id: 'test' },
+    storage: {
+      local: {
+        get: async keys => {
+          const result = {};
+          for (const key of Array.isArray(keys) ? keys : [keys]) {
+            if (key in stored) result[key] = stored[key];
+          }
+          return result;
+        },
+        set: async values => { Object.assign(stored, values); }
+      }
+    }
+  });
+
+  h.translator.ensureChannelAutoToggle();
+  h.translator.toggleChannelAutoTranslate();
+  await flushMicrotasks();
+  assert.deepEqual([...stored.discordAutoTranslateChannels], ['100']);
+
+  // Simulate reload on channel 100 with a fresh translator instance sharing the same storage.
+  const reloaded = autoTranslateDiscord([
+    ['Existing after reload', true, { author: 'Bob', authorId: '222', numId: 200 }]
+  ], fakeElement());
+  reloaded.translator.currentChannelId = null;
+  reloaded.context.document.hidden = false;
+  Object.assign(reloaded.context[apiNamespace], h.context[apiNamespace]);
+
+  await reloaded.translator.checkState();
+  assert.equal(reloaded.translator.autoTranslateChannels.has('100'), true);
+
+  await reloaded.translator.processMessageBatch();
+  await flushMicrotasks();
+  assert.equal(reloaded.translator.autoTranslateChannel, true);
+  assert.equal(reloaded.translator.channelAutoToggle.classList.contains('active'), true);
+  assert.deepEqual(reloaded.calls, []);
+
+  reloaded.add('New after reload', true, { author: 'Bob', authorId: '222', numId: 201 });
+  await reloaded.translator.processMessageBatch();
+  await flushMicrotasks();
+  assert.deepEqual(reloaded.calls, ['New after reload']);
+
+  // Switching to channel 200 keeps Auto OFF there.
+  reloaded.setChannel('200');
+  await reloaded.translator.processMessageBatch();
+  assert.equal(reloaded.translator.autoTranslateChannel, false);
+  assert.equal(reloaded.translator.channelAutoToggle.classList.contains('active'), false);
+
+  // Returning to channel 100 and toggling OFF removes it from storage.
+  reloaded.setChannel('100');
+  await reloaded.translator.processMessageBatch();
+  assert.equal(reloaded.translator.autoTranslateChannel, true);
+  reloaded.translator.toggleChannelAutoTranslate();
+  await flushMicrotasks();
+  assert.deepEqual([...stored.discordAutoTranslateChannels], []);
 });
 
 test('persisted auto-translate authors survive Discord reload via storage.local', async () => {
