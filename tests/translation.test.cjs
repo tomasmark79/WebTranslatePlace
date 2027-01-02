@@ -1214,20 +1214,23 @@ test('extractCleanText and filterFormattedText remove Discord DOM chrome and tec
   const translator = Object.create(context.Translator.prototype);
 
   // DOM node stripping.
-  let usedSelector = '';
+  const usedSelectors = [];
   const fakeClone = {
     textContent: 'Hello world',
     querySelectorAll(selector) {
-      usedSelector = selector;
+      usedSelectors.push(selector);
+      if (selector.includes('emojiContainer')) return [];
       return [{ remove() { fakeClone.removed = (fakeClone.removed || 0) + 1; } }];
     }
   };
   const el = { cloneNode: () => fakeClone };
   assert.equal(translator.extractCleanText(el), 'Hello world');
   assert.equal(fakeClone.removed, 1);
-  for (const token of ['codeContainer', 'codeBlock', 'mention', 'timestamp_', 'edited_', 'emojiContainer', 'time', 'svg']) {
-    assert.ok(usedSelector.includes(token), `Missing selector token: ${token}`);
+  const stripSelector = usedSelectors[0] || '';
+  for (const token of ['codeContainer', 'codeBlock', 'mention', 'timestamp_', 'edited_', 'time', 'svg']) {
+    assert.ok(stripSelector.includes(token), `Missing selector token: ${token}`);
   }
+  assert.ok(usedSelectors.some(sel => sel.includes('emojiContainer')));
 
   // Raw text filtering.
   const mixed = [
@@ -1257,6 +1260,96 @@ test('extractCleanText and filterFormattedText remove Discord DOM chrome and tec
   assert.equal(translator.filterFormattedText('12345 67890 !@#'), '');
   assert.equal(translator.filterFormattedText('<@12345> <:wave:67890>'), '');
   assert.equal(translator.filterFormattedText('{\n  "key": "value"\n}'), '');
+});
+
+test('Unicode and Discord DOM emojis are preserved in place while only text is translated', async () => {
+  const { context } = load([]);
+  const makeNode = (tag, text = '') => {
+    const el = fakeElement(tag);
+    el.textContent = text;
+    el.childNodes = [];
+    el.appendChild = child => { el.childNodes.push(child); return child; };
+    el.replaceChildren = () => { el.childNodes = []; };
+    el.cloneNode = () => makeNode(tag, el.textContent);
+    el.querySelectorAll = () => [];
+    return el;
+  };
+  context.document = {
+    createElement: tag => makeNode(tag.toUpperCase()),
+    createTextNode: text => ({ nodeType: 3, textContent: text })
+  };
+  const renderText = node => node.childNodes.map(c =>
+    c.nodeType === 3 ? c.textContent : (c.alt || `[${c.tagName}]`)
+  ).join('');
+
+  const translator = Object.create(context.Translator.prototype);
+  const sent = [];
+  Object.assign(translator, {
+    isActive: true, stateRevision: 0, context: { isInvalid: false },
+    messageTranslations: new Map(), translationCache: new Map(),
+    TRANSLATION_CLASS: 'discord-translator-translation',
+    FLAG_CONTAINER_CLASS: 'discord-translator-flag-container',
+    isMessageBeingEdited: () => false,
+    setFlagStatus() {},
+    translateText: async text => {
+      sent.push(text);
+      return 'Miluji ⟦1⟧ moc';
+    }
+  });
+
+  // Leading, inline, and trailing Unicode emojis.
+  const parent = makeNode('DIV');
+  const msg = makeNode('DIV', '👍 I love 🍕 so much 🔥');
+  parent.insertBefore(msg);
+  const flag = makeNode('BUTTON');
+  await translator.translateSingleMessage(msg, 'emoji-1', flag);
+  assert.deepEqual(sent, ['I love ⟦1⟧ so much']);
+  assert.equal(renderText(translator.messageTranslations.get('emoji-1').translatedElement), '👍 Miluji 🍕 moc 🔥');
+
+  // Emoji-only message produces empty text and is not sent to the API.
+  const emojiOnly = makeNode('DIV', '😂🔥');
+  assert.equal(translator.extractCleanText(emojiOnly), '');
+
+  // Fallback when translator drops an inline emoji marker.
+  translator.translateText = async () => 'Miluji moc';
+  const msg2 = makeNode('DIV', 'I love 🍕 so much');
+  parent.insertBefore(msg2);
+  await translator.translateSingleMessage(msg2, 'emoji-2', flag);
+  assert.equal(renderText(translator.messageTranslations.get('emoji-2').translatedElement), 'Miluji moc 🍕');
+
+  // Discord DOM emoji nodes (img.emoji) are cloned and preserved in place.
+  const makeDomEmoji = alt => {
+    const node = {
+      alt,
+      tagName: 'IMG',
+      parentElement: null,
+      cloneNode() { return makeDomEmoji(alt); }
+    };
+    return node;
+  };
+  const domEmoji = makeDomEmoji(':party:');
+  const domMsgClone = {
+    textContent: 'Hello world',
+    querySelectorAll(selector) {
+      if (selector.includes('emojiContainer')) return [domEmoji];
+      return [];
+    }
+  };
+  domEmoji.replaceWith = token => { domMsgClone.textContent = `${token} Hello world`; };
+  const domMsg = {
+    isConnected: true,
+    parentElement: parent,
+    tagName: 'DIV',
+    className: 'markup',
+    style: { cssText: '', getPropertyValue: () => '', getPropertyPriority: () => '', setProperty() {}, removeProperty() {} },
+    textContent: ':party: Hello world',
+    cloneNode: () => domMsgClone
+  };
+  sent.length = 0;
+  translator.translateText = async text => { sent.push(text); return 'Ahoj světe'; };
+  await translator.translateSingleMessage(domMsg, 'emoji-dom', flag);
+  assert.deepEqual(sent, ['Hello world']);
+  assert.equal(renderText(translator.messageTranslations.get('emoji-dom').translatedElement), ':party: Ahoj světe');
 });
 
 test('ElementTranslator disables auto-translate and keeps channel toolbar untouched', () => {

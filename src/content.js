@@ -1343,8 +1343,11 @@ class DiscordTranslator {
       flagIcon.title = 'Translating…';
       flagIcon.setAttribute('aria-label', flagIcon.title);
       
-      // Extract text content
-      const textContent = this.extractCleanText(messageElement);
+      // Extract translatable text while preserving emojis
+      const payload = (this.extractCleanText !== DiscordTranslator.prototype.extractCleanText)
+        ? { text: this.extractCleanText(messageElement), leading: [], trailing: [], inline: new Map() }
+        : this.extractTranslatablePayload(messageElement);
+      const textContent = payload.text;
       if (!textContent || textContent.trim().length === 0) {
         logger.debug(`⏭️ No text to translate [${messageId}]`);
         this.setFlagStatus(flagIcon, 'idle');
@@ -1356,7 +1359,7 @@ class DiscordTranslator {
       // Check cache first
       if (this.translationCache.has(textContent)) {
         const cachedTranslation = this.translationCache.get(textContent);
-        this.displaySingleTranslation(messageElement, cachedTranslation, messageId, flagIcon);
+        this.displaySingleTranslation(messageElement, cachedTranslation, messageId, flagIcon, true, payload);
         logger.log(`✅ Message [${messageId}] translated from cache`);
         return;
       }
@@ -1373,7 +1376,7 @@ class DiscordTranslator {
         if (this.messageTranslations.has(messageId)) {
           this.updateTranslation(messageId, translation, true);
         } else if (messageElement.isConnected) {
-          this.displaySingleTranslation(messageElement, translation, messageId, flagIcon);
+          this.displaySingleTranslation(messageElement, translation, messageId, flagIcon, true, payload);
         }
         this.setFlagStatus(flagIcon, 'done');
         logger.log(`✅ Message [${messageId}] translated successfully`);
@@ -1396,14 +1399,8 @@ class DiscordTranslator {
     }
   }
 
-  /**
-   * Extract clean text from message element
-   */
-  extractCleanText(element) {
-    const clone = element.cloneNode(true);
-    
-    // Remove Discord-specific and formatted elements
-    const elementsToRemove = clone.querySelectorAll(
+  getStripSelector() {
+    return (
       '[class*="repliedMessage"], ' +
       '[class*="repliedText"], ' +
       '[class*="embed"], ' +
@@ -1414,13 +1411,86 @@ class DiscordTranslator {
       '[class*="timestamp_"], ' +
       '[class*="edited_"], ' +
       'time, ' +
-      '[class*="emojiContainer"], ' +
-      'img, video, audio, svg'
+      'video, audio, svg, ' +
+      'img:not([class*="emoji"])'
     );
-    
+  }
+
+  /**
+   * Extract clean translatable text and preserve emojis (DOM nodes and Unicode)
+   */
+  extractTranslatablePayload(element) {
+    if (typeof element?.cloneNode !== 'function') {
+      return { text: this.extractCleanText(element), leading: [], trailing: [], inline: new Map() };
+    }
+    const clone = element.cloneNode(true);
+    const elementsToRemove = clone.querySelectorAll(this.getStripSelector());
     elementsToRemove.forEach(el => el.remove());
-    
-    return this.filterFormattedText(clone.textContent || '');
+
+    const emojis = [];
+    const emojiNodes = clone.querySelectorAll?.('[class*="emojiContainer"], img[class*="emoji"]') || [];
+    emojiNodes.forEach(el => {
+      if (el.parentElement?.closest?.('[class*="emojiContainer"]')) return;
+      const idx = emojis.length;
+      emojis.push({ type: 'node', node: el.cloneNode(true) });
+      if (typeof el.replaceWith === 'function') {
+        el.replaceWith(`⟦${idx}⟧`);
+      } else {
+        el.remove();
+      }
+    });
+
+    let text = clone.textContent || '';
+    text = text.replace(/(?:\p{Extended_Pictographic}(?:\uFE0F|\u200D\p{Extended_Pictographic}|\p{Emoji_Modifier})*)/gu, match => {
+      const idx = emojis.length;
+      emojis.push({ type: 'text', text: match });
+      return `⟦${idx}⟧`;
+    });
+
+    text = this.filterFormattedText(text);
+    if (!text) {
+      return { text: '', leading: [], trailing: [], inline: new Map() };
+    }
+
+    const leading = [];
+    let leadMatch;
+    while ((leadMatch = text.match(/^(\s*)⟦(\d+)⟧(\s*)/))) {
+      const idx = Number(leadMatch[2]);
+      if (emojis[idx]) {
+        leading.push({ emoji: emojis[idx], trailingSpace: Boolean(leadMatch[3]) });
+      }
+      text = text.slice(leadMatch[0].length);
+    }
+
+    const trailing = [];
+    let trailMatch;
+    while ((trailMatch = text.match(/(\s*)⟦(\d+)⟧(\s*)$/))) {
+      const idx = Number(trailMatch[2]);
+      if (emojis[idx]) {
+        trailing.unshift({ emoji: emojis[idx], leadingSpace: Boolean(trailMatch[1]) });
+      }
+      text = text.slice(0, trailMatch.index);
+    }
+
+    text = text.trim();
+    if (!/\p{L}/u.test(text.replace(/⟦\s*\d+\s*⟧/g, ''))) {
+      return { text: '', leading: [], trailing: [], inline: new Map() };
+    }
+
+    const inline = new Map();
+    for (const match of text.matchAll(/⟦(\d+)⟧/g)) {
+      const idx = Number(match[1]);
+      if (emojis[idx]) inline.set(idx, emojis[idx]);
+    }
+
+    return { text, leading, trailing, inline };
+  }
+
+  /**
+   * Extract clean text from message element
+   */
+  extractCleanText(element) {
+    return this.extractTranslatablePayload(element).text;
   }
 
   /**
@@ -1450,7 +1520,7 @@ class DiscordTranslator {
     });
 
     const cleaned = filteredLines.join('\n').replace(/\n{3,}/g, '\n\n').trim();
-    if (!/\p{L}/u.test(cleaned)) return '';
+    if (!/\p{L}/u.test(cleaned.replace(/⟦\s*\d+\s*⟧/g, ''))) return '';
     return cleaned;
   }
 
@@ -1461,10 +1531,68 @@ class DiscordTranslator {
     return TranslationService.translate(text, onProgress);
   }
 
+  renderTranslationContent(translationElement, translatedText, emojiPayload) {
+    if (!emojiPayload ||
+        (!emojiPayload.leading?.length && !emojiPayload.trailing?.length && !(emojiPayload.inline?.size > 0))) {
+      translationElement.textContent = translatedText;
+      return;
+    }
+
+    if (typeof translationElement.replaceChildren === 'function') {
+      translationElement.replaceChildren();
+    } else {
+      translationElement.textContent = '';
+    }
+
+    const appendText = str => {
+      if (!str) return;
+      translationElement.appendChild(document.createTextNode(str));
+    };
+    const appendEmoji = entry => {
+      if (entry.type === 'node') {
+        translationElement.appendChild(entry.node.cloneNode(true));
+      } else {
+        appendText(entry.text);
+      }
+    };
+
+    for (const item of emojiPayload.leading || []) {
+      appendEmoji(item.emoji);
+      if (item.trailingSpace) appendText(' ');
+    }
+
+    const usedInline = new Set();
+    let cursor = 0;
+    const text = String(translatedText || '');
+    for (const match of text.matchAll(/⟦\s*(\d+)\s*⟧/g)) {
+      appendText(text.slice(cursor, match.index));
+      const idx = Number(match[1]);
+      const emoji = emojiPayload.inline?.get(idx);
+      if (emoji) {
+        appendEmoji(emoji);
+        usedInline.add(idx);
+      }
+      cursor = match.index + match[0].length;
+    }
+    appendText(text.slice(cursor));
+
+    for (const [idx, emoji] of emojiPayload.inline?.entries() || []) {
+      if (!usedInline.has(idx)) {
+        appendText(' ');
+        appendEmoji(emoji);
+      }
+    }
+
+    for (const item of emojiPayload.trailing || []) {
+      if (item.leadingSpace) appendText(' ');
+      appendEmoji(item.emoji);
+    }
+  }
+
   /**
    * Display the translation in place; keep the original node untouched for Discord.
    */
-  displaySingleTranslation(messageElement, translatedText, messageId, flagIcon, complete = true) {
+  displaySingleTranslation(messageElement, translatedText, messageId, flagIcon, complete = true, emojiPayload = null) {
     if (!messageElement?.isConnected || !messageElement.parentElement) {
       throw new Error('The message is no longer on the page.');
     }
@@ -1476,7 +1604,7 @@ class DiscordTranslator {
     const translationElement = document.createElement(messageElement.tagName.toLowerCase());
     translationElement.className = `${messageElement.className} ${this.TRANSLATION_CLASS}`.trim();
     translationElement.style.cssText = messageElement.style.cssText;
-    translationElement.textContent = translatedText;
+    this.renderTranslationContent(translationElement, translatedText, emojiPayload);
     translationElement.setAttribute('lang', 'cs');
     translationElement.setAttribute('data-message-id', messageId);
     messageElement.parentElement.insertBefore(translationElement, messageElement);
@@ -1486,6 +1614,7 @@ class DiscordTranslator {
     const state = {
       text: messageElement.textContent.trim(),
       translation: translatedText,
+      emojiPayload,
       element: messageElement,
       translatedElement: translationElement,
       originalDisplay,
@@ -1587,7 +1716,7 @@ class DiscordTranslator {
     if (!text?.trim()) return;
     state.translation = text;
     state.complete = complete;
-    state.translatedElement.textContent = text;
+    this.renderTranslationContent(state.translatedElement, text, state.emojiPayload);
     this.setTranslationVisible(state, state.showingTranslation);
   }
 
@@ -1800,10 +1929,8 @@ class ElementTranslator extends DiscordTranslator {
       !!element.closest('.mx_ReplyTile, .mx_ReplyChain, .mx_EventTile_caption, .mx_TextualBody_urlPreviews, .mx_LinkPreviewWidget, [data-testid="event-tile-slot-replyChain"]');
   }
 
-  extractCleanText(element) {
-    const clone = element.cloneNode(true);
-    clone.querySelectorAll('mx-reply, .mx_ReplyTile, .mx_ReplyChain, .mx_TextualBody_urlPreviews, .mx_LinkPreviewWidget, .mx_MTextBody_edited, [data-textual-body-annotation-wrapper] > button, pre, code, img, video, audio').forEach(node => node.remove());
-    return this.filterFormattedText(clone.textContent || '');
+  getStripSelector() {
+    return 'mx-reply, .mx_ReplyTile, .mx_ReplyChain, .mx_TextualBody_urlPreviews, .mx_LinkPreviewWidget, .mx_MTextBody_edited, [data-textual-body-annotation-wrapper] > button, pre, code, video, audio, svg, img:not([class*="emoji"])';
   }
 
   collectMessageGroups(allMessages) {
