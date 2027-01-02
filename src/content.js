@@ -32,6 +32,7 @@ const CONFIG = {
   // Translation settings
   UPDATE_DEBOUNCE_MS: 150,            // Coalesce message/scroll changes
   DBLCLICK_DELAY_MS: 220,             // Distinguish single-click from double-click on Discord icons
+  BUBBLE_HIDE_DELAY_MS: 150,          // Grace period to move pointer from icon into original bubble
   MAX_CACHE_ENTRIES: 200,             // Bound retained translations per tab
   TRANSLATION_API_URL: 'http://127.0.0.1:5001', // Default; overridden by extension settings
   TRANSLATION_TIMEOUT_MS: 15 * 60 * 1000, // Total timeout including queue time
@@ -237,6 +238,11 @@ class DiscordTranslator {
     this.FLAG_ICON_CLASS = 'discord-translator-flag-icon';
     this.FLAG_CONTAINER_CLASS = 'discord-translator-flag-container';
     this.CHANNEL_TOGGLE_CLASS = 'discord-translator-channel-auto-toggle';
+    this.ORIGINAL_TOOLTIP_CLASS = 'discord-translator-original-tooltip';
+    this.activeOriginalBubble = null;
+    this.activeOriginalBubbleIcon = null;
+    this.bubbleHideTimer = null;
+    this.onBubbleScroll = null;
     this.supportsAutoTranslate = true;
     this.autoTranslateChannel = false;
     this.autoTranslateChannelBaseline = null;
@@ -420,6 +426,34 @@ class DiscordTranslator {
         flex: 0 0 auto;
       }
 
+      .${this.ORIGINAL_TOOLTIP_CLASS} {
+        position: fixed;
+        z-index: 10000;
+        box-sizing: border-box;
+        max-width: min(560px, calc(100vw - 24px));
+        max-height: 60vh;
+        overflow-y: auto;
+        padding: 8px 10px;
+        border-radius: 8px;
+        pointer-events: auto;
+        background: var(--background-floating, var(--background-primary, #2b2d31));
+        color: var(--text-normal, #dbdee1);
+        border: 1px solid var(--background-modifier-accent, rgba(128, 128, 128, 0.28));
+        box-shadow: 0 6px 20px rgba(0, 0, 0, 0.26);
+      }
+
+      .theme-light .${this.ORIGINAL_TOOLTIP_CLASS},
+      [data-theme="light"] .${this.ORIGINAL_TOOLTIP_CLASS} {
+        background: var(--background-floating, #ffffff);
+        color: var(--text-normal, #313338);
+      }
+
+      .${this.ORIGINAL_TOOLTIP_CLASS}-item + .${this.ORIGINAL_TOOLTIP_CLASS}-item {
+        margin-top: 6px;
+        padding-top: 6px;
+        border-top: 1px solid var(--background-modifier-accent, rgba(128, 128, 128, 0.2));
+      }
+
       @media (prefers-reduced-motion: reduce) {
         .${this.FLAG_ICON_CLASS}.translating { animation: none; }
       }
@@ -582,7 +616,7 @@ class DiscordTranslator {
 
   mutationTouchesMessages(record) {
     const selector = this.mutationSelector || '[class*="markup"], [id^="chat-messages-"], [id^="message-content-"], section[class*="title_"], [class*="toolbar_"]';
-    const ownSelector = [this.FLAG_CONTAINER_CLASS, this.TRANSLATION_CLASS, this.CHANNEL_TOGGLE_CLASS]
+    const ownSelector = [this.FLAG_CONTAINER_CLASS, this.TRANSLATION_CLASS, this.CHANNEL_TOGGLE_CLASS, this.ORIGINAL_TOOLTIP_CLASS]
       .filter(Boolean).map(cls => `.${cls}`).join(', ');
     const element = record.target.nodeType === 1 ? record.target : record.target.parentElement;
     if (element?.closest(ownSelector)) return false;
@@ -622,6 +656,7 @@ class DiscordTranslator {
     this.processingDirty = false;
     if (this.processingTimer !== null) clearTimeout(this.processingTimer);
     this.processingTimer = null;
+    this.hideOriginalBubble?.();
     this.messageObserver?.disconnect();
     this.messageObserver = null;
     document.removeEventListener('scroll', this.onPageChange, true);
@@ -794,7 +829,7 @@ class DiscordTranslator {
       // above the viewport. Translated originals themselves have display:none.
       const anchor = messages.find(element => {
         const state = this.messageTranslations.get(this.getMessageId(element));
-        return this.isElementVisible((state?.showingTranslation && !state.hoveringOriginal) ? state.translatedElement : element);
+        return this.isElementVisible(state?.showingTranslation ? state.translatedElement : element);
       });
       if (!group && !anchor) continue;
       if (!group) {
@@ -1356,9 +1391,16 @@ class DiscordTranslator {
         void this.translateSingleMessage(messageElement, messageId, flagIcon);
       }
     };
+    flagIcon.addEventListener('mouseenter', () => {
+      this.showOriginalBubbleForIcon(flagIcon);
+    });
+    flagIcon.addEventListener('mouseleave', () => {
+      this.scheduleHideOriginalBubble();
+    });
     flagIcon.addEventListener('click', (event) => {
       event.preventDefault();
       event.stopPropagation();
+      this.hideOriginalBubble();
       if (!this.supportsAutoTranslate || !flagIcon.translationGroup || event.detail === 0) {
         runSingleClick();
       } else if (event.detail === 1) {
@@ -1373,6 +1415,7 @@ class DiscordTranslator {
       if (!this.supportsAutoTranslate || !flagIcon.translationGroup) return;
       event.preventDefault();
       event.stopPropagation();
+      this.hideOriginalBubble();
       if (clickTimer !== null) {
         clearTimeout(clickTimer);
         clickTimer = null;
@@ -1699,16 +1742,10 @@ class DiscordTranslator {
       icon: flagIcon,
       showingTranslation: false,
       complete,
-      hoveringOriginal: false,
-      hoverMinHeightApplied: false,
-      hoverPrevMinHeight: '',
-      hoverPrevMinHeightPriority: '',
-      hoverCleanup: null,
       timestamp: Date.now()
     };
     this.messageTranslations.set(messageId, state);
     this.setTranslationVisible(state, true);
-    this.attachOriginalHoverPreview(state);
   }
 
   applyTranslationDisplay(state, showTranslation) {
@@ -1725,64 +1762,107 @@ class DiscordTranslator {
     }
   }
 
-  clearHoverMinHeight(state) {
-    if (!state?.hoverMinHeightApplied) return;
-    if (state.hoverPrevMinHeight) {
-      state.element.style.setProperty('min-height', state.hoverPrevMinHeight, state.hoverPrevMinHeightPriority);
-    } else {
-      state.element.style.removeProperty('min-height');
+  cancelHideOriginalBubble() {
+    if (this.bubbleHideTimer !== null && this.bubbleHideTimer !== undefined) {
+      clearTimeout(this.bubbleHideTimer);
+      this.bubbleHideTimer = null;
     }
-    state.hoverMinHeightApplied = false;
   }
 
-  attachOriginalHoverPreview(state) {
-    if (typeof state.translatedElement.addEventListener !== 'function' ||
-        typeof state.element.addEventListener !== 'function') {
+  scheduleHideOriginalBubble() {
+    this.cancelHideOriginalBubble();
+    if (!this.activeOriginalBubble) return;
+    this.bubbleHideTimer = setTimeout(() => {
+      this.bubbleHideTimer = null;
+      this.hideOriginalBubble();
+    }, CONFIG.BUBBLE_HIDE_DELAY_MS);
+  }
+
+  hideOriginalBubble() {
+    this.cancelHideOriginalBubble();
+    if (this.onBubbleScroll) {
+      document.removeEventListener?.('scroll', this.onBubbleScroll, true);
+      this.onBubbleScroll = null;
+    }
+    this.activeOriginalBubble?.remove?.();
+    this.activeOriginalBubble = null;
+    this.activeOriginalBubbleIcon = null;
+  }
+
+  getTranslatedStatesForIcon(flagIcon) {
+    if (flagIcon?.translationGroup) {
+      return flagIcon.translationGroup.messages
+        .map(el => this.messageTranslations.get(this.getMessageId(el)))
+        .filter(s => s?.showingTranslation && s.element?.isConnected);
+    }
+    const id = flagIcon?.getAttribute?.('data-message-id');
+    const state = id ? this.messageTranslations.get(id) : null;
+    return (state?.showingTranslation && state.element?.isConnected) ? [state] : [];
+  }
+
+  showOriginalBubbleForIcon(flagIcon) {
+    if (!this.isActive || this.context?.isInvalid || !document?.body) return;
+    this.cancelHideOriginalBubble();
+    const states = this.getTranslatedStatesForIcon(flagIcon);
+    if (!states.length) {
+      if (this.activeOriginalBubbleIcon === flagIcon) this.hideOriginalBubble();
       return;
     }
-    const revealOriginal = () => {
-      if (!state.showingTranslation || !state.element.isConnected ||
-          !state.translatedElement.isConnected || this.isMessageBeingEdited(state.element)) {
-        return;
-      }
-      // Hold the translated height while previewing original so multi-line messages don't shrink & flicker.
-      const rect = state.translatedElement.getBoundingClientRect?.();
-      if (rect && rect.height > 0 && !state.hoverMinHeightApplied) {
-        state.hoverPrevMinHeight = state.element.style.getPropertyValue('min-height');
-        state.hoverPrevMinHeightPriority = state.element.style.getPropertyPriority('min-height');
-        state.element.style.setProperty('min-height', `${Math.ceil(rect.height)}px`);
-        state.hoverMinHeightApplied = true;
-      }
-      state.hoveringOriginal = true;
-      this.applyTranslationDisplay(state, false);
-    };
-    const restoreTranslated = () => {
-      if (!state.hoveringOriginal) return;
-      state.hoveringOriginal = false;
-      this.clearHoverMinHeight(state);
-      if (state.showingTranslation && state.element.isConnected &&
-          state.translatedElement.isConnected && !this.isMessageBeingEdited(state.element)) {
-        this.applyTranslationDisplay(state, true);
-      }
-    };
-    const onTranslatedEnter = () => {
-      if (!state.showingTranslation || state.hoveringOriginal) return;
-      revealOriginal();
-    };
+    if (this.activeOriginalBubble && this.activeOriginalBubbleIcon === flagIcon &&
+        this.activeOriginalBubble.isConnected) {
+      return;
+    }
+    this.hideOriginalBubble();
 
-    const row = state.element.closest?.('[id^="chat-messages-"]') || state.element.parentElement;
-    const leaveTarget = (row && row !== state.element && row !== state.translatedElement &&
-      typeof row.addEventListener === 'function') ? row : state.element;
+    const bubble = document.createElement('div');
+    bubble.className = this.ORIGINAL_TOOLTIP_CLASS;
+    bubble.setAttribute('role', 'tooltip');
+    for (const state of states) {
+      const item = document.createElement('div');
+      item.className = `${this.ORIGINAL_TOOLTIP_CLASS}-item`;
+      const clone = state.element.cloneNode(true);
+      clone.removeAttribute?.('id');
+      if (state.originalDisplay) {
+        clone.style.setProperty('display', state.originalDisplay, state.originalPriority);
+      } else {
+        clone.style.removeProperty('display');
+      }
+      item.appendChild(clone);
+      bubble.appendChild(item);
+    }
 
-    state.translatedElement.addEventListener('mouseenter', onTranslatedEnter);
-    leaveTarget.addEventListener('mouseleave', restoreTranslated);
+    const vw = window.innerWidth || document.documentElement?.clientWidth || 1024;
+    const vh = window.innerHeight || document.documentElement?.clientHeight || 768;
+    const iconRect = flagIcon.getBoundingClientRect?.();
+    if (iconRect) {
+      const maxWidth = Math.min(560, Math.max(vw - 24, 240));
+      const availLeft = Math.floor(iconRect.left) - 16;
+      const width = availLeft >= 240 ? Math.min(maxWidth, availLeft) : maxWidth;
+      const left = availLeft >= 240
+        ? Math.max(8, Math.floor(iconRect.left) - 8 - width)
+        : Math.max(8, Math.min(Math.floor(iconRect.left) - width, vw - width - 8));
+      const top = Math.max(8, Math.floor(iconRect.top) - 8);
+      bubble.style.width = `${width}px`;
+      bubble.style.left = `${left}px`;
+      bubble.style.top = `${top}px`;
+    }
 
-    state.hoverCleanup = () => {
-      state.hoveringOriginal = false;
-      this.clearHoverMinHeight(state);
-      state.translatedElement.removeEventListener?.('mouseenter', onTranslatedEnter);
-      leaveTarget.removeEventListener?.('mouseleave', restoreTranslated);
+    document.body.appendChild(bubble);
+    const tipRect = bubble.getBoundingClientRect?.();
+    if (tipRect && tipRect.bottom > vh - 8) {
+      bubble.style.top = `${Math.max(8, Math.floor(vh - tipRect.height - 8))}px`;
+    }
+
+    bubble.addEventListener?.('mouseenter', () => this.cancelHideOriginalBubble());
+    bubble.addEventListener?.('mouseleave', () => this.scheduleHideOriginalBubble());
+    this.onBubbleScroll = event => {
+      if (event?.target === bubble || bubble.contains?.(event?.target)) return;
+      this.hideOriginalBubble();
     };
+    document.addEventListener?.('scroll', this.onBubbleScroll, true);
+
+    this.activeOriginalBubble = bubble;
+    this.activeOriginalBubbleIcon = flagIcon;
   }
 
   updateTranslation(messageId, text, complete = false) {
@@ -1814,14 +1894,11 @@ class DiscordTranslator {
   setTranslationVisible(state, showTranslation) {
     const group = state.icon?.translationGroup;
     if (group) showTranslation = group.showingTranslation;
-    if (state.showingTranslation !== showTranslation) {
-      state.hoveringOriginal = false;
-      this.clearHoverMinHeight(state);
+    if (!showTranslation && this.activeOriginalBubbleIcon === state.icon) {
+      this.hideOriginalBubble();
     }
     state.showingTranslation = showTranslation;
-    if (!state.hoveringOriginal) {
-      this.applyTranslationDisplay(state, showTranslation);
-    }
+    this.applyTranslationDisplay(state, showTranslation);
     if (group) {
       this.refreshGroupIcon(group);
       return;
@@ -1850,8 +1927,9 @@ class DiscordTranslator {
   }
 
   restoreTranslation(state, removeIcon = true) {
-    state.hoverCleanup?.();
-    state.hoverCleanup = null;
+    if (this.activeOriginalBubbleIcon === state.icon) {
+      this.hideOriginalBubble();
+    }
     if (state.originalDisplay) {
       state.element.style.setProperty('display', state.originalDisplay, state.originalPriority);
     } else {
@@ -1862,6 +1940,7 @@ class DiscordTranslator {
   }
 
   cleanupTranslations() {
+    this.hideOriginalBubble?.();
     for (const state of this.messageTranslations.values()) {
       this.restoreTranslation(state);
     }
@@ -1871,6 +1950,9 @@ class DiscordTranslator {
     document.querySelectorAll(`.${this.FLAG_CONTAINER_CLASS}`).forEach(icon => icon.remove());
     if (this.CHANNEL_TOGGLE_CLASS) {
       document.querySelectorAll(`.${this.CHANNEL_TOGGLE_CLASS}`).forEach(el => el.remove());
+    }
+    if (this.ORIGINAL_TOOLTIP_CLASS) {
+      document.querySelectorAll(`.${this.ORIGINAL_TOOLTIP_CLASS}`).forEach(el => el.remove());
     }
   }
 

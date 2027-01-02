@@ -1179,11 +1179,35 @@ test('persisted auto-translate authors survive Discord reload via storage.local'
   assert.deepEqual({ ...stored.discordAutoTranslateAuthors }, {});
 });
 
-test('hovering a translated message reveals original immediately, holds min-height, and restores on row leave', () => {
+test('hovering the translation icon shows a floating original bubble without layout shift', () => {
   const { context } = load([]);
+  const timers = new Map();
+  let nextTimerId = 1;
+  context.setTimeout = (fn, ms) => {
+    const id = nextTimerId++;
+    timers.set(id, { fn, ms });
+    return id;
+  };
+  context.clearTimeout = id => { timers.delete(id); };
+
   const makeEventEl = tag => {
     const el = fakeElement(tag);
     el.listeners = new Map();
+    el.children = [];
+    el.appendChild = child => {
+      el.children.push(child);
+      child.parentElement = el;
+      child.isConnected = true;
+      return child;
+    };
+    el.remove = () => {
+      if (el.parentElement) {
+        const idx = el.parentElement.children.indexOf(el);
+        if (idx >= 0) el.parentElement.children.splice(idx, 1);
+      }
+      el.parentElement = null;
+      el.isConnected = false;
+    };
     el.addEventListener = (type, fn) => {
       if (!el.listeners.has(type)) el.listeners.set(type, new Set());
       el.listeners.get(type).add(fn);
@@ -1191,82 +1215,110 @@ test('hovering a translated message reveals original immediately, holds min-heig
     el.removeEventListener = (type, fn) => {
       el.listeners.get(type)?.delete(fn);
     };
-    el.emit = type => {
-      for (const fn of [...(el.listeners.get(type) || [])]) fn();
+    el.emit = (type, event = {}) => {
+      for (const fn of [...(el.listeners.get(type) || [])]) fn(event);
+    };
+    el.cloneNode = () => {
+      const cloned = makeEventEl(el.tagName);
+      cloned.textContent = el.textContent;
+      cloned.id = el.id;
+      return cloned;
+    };
+    el.removeAttribute = name => {
+      if (name === 'id') el.id = '';
+      el.attrs?.delete?.(name);
     };
     return el;
   };
 
-  const row = makeEventEl('DIV');
-  const original = makeEventEl('DIV');
-  original.textContent = 'Hello world';
-  original.closest = selector => selector === '[id^="chat-messages-"]' ? row : null;
-  row.insertBefore(original);
-
+  const body = makeEventEl('BODY');
+  context.window = { innerWidth: 1200, innerHeight: 800 };
   context.document = {
-    createElement: tag => {
-      const el = makeEventEl(tag.toUpperCase());
-      el.getBoundingClientRect = () => ({ height: 64.2 });
-      return el;
-    }
+    body,
+    documentElement: { clientWidth: 1200, clientHeight: 800 },
+    createElement: tag => makeEventEl(tag.toUpperCase()),
+    querySelectorAll: () => [],
+    addEventListener() {},
+    removeEventListener() {}
   };
 
   const translator = Object.create(context.Translator.prototype);
   Object.assign(translator, {
+    isActive: true,
     context: { isInvalid: false },
     messageTranslations: new Map(),
+    messageGroups: new Map(),
     TRANSLATION_CLASS: 'discord-translator-translation',
     FLAG_CONTAINER_CLASS: 'discord-translator-flag-container',
-    isMessageBeingEdited: () => false
+    FLAG_ICON_CLASS: 'discord-translator-flag-icon',
+    ORIGINAL_TOOLTIP_CLASS: 'discord-translator-original-tooltip',
+    activeOriginalBubble: null,
+    activeOriginalBubbleIcon: null,
+    bubbleHideTimer: null,
+    onBubbleScroll: null,
+    getMessageId: el => el.id,
+    isMessageBeingEdited: () => false,
+    setFlagStatus() {}
   });
 
-  translator.displaySingleTranslation(original, 'Ahoj světe\ndruhý řádek', 'msg-1', null);
+  const row = makeEventEl('DIV');
+  const original = makeEventEl('DIV');
+  original.id = 'msg-1';
+  original.textContent = 'Original line 1\nOriginal line 2';
+  row.appendChild(original);
+
+  const container = translator.createFlagElement(original, 'msg-1');
+  const icon = container.children[0];
+  icon.closest = () => container;
+  icon.getBoundingClientRect = () => ({ left: 900, top: 200, right: 924, bottom: 224 });
+
+  // Untranslated icon hover does not create a bubble.
+  icon.emit('mouseenter');
+  assert.equal(body.children.length, 0);
+
+  // Display translation and hover icon -> bubble mounts in document.body without altering message visibility.
+  translator.displaySingleTranslation(original, 'Překlad řádek 1\nPřeklad řádek 2', 'msg-1', icon);
   const state = translator.messageTranslations.get('msg-1');
-  const translated = state.translatedElement;
-
-  // Hovering immediately reveals original, holds translated height, and keeps showingTranslation = true.
-  translated.emit('mouseenter');
-  assert.equal(state.showingTranslation, true);
-  assert.equal(state.hoveringOriginal, true);
-  assert.equal(original.style.getPropertyValue('display'), '');
-  assert.equal(original.style.getPropertyValue('min-height'), '65px');
-  assert.equal(translated.hidden, true);
-  // Rescanning while hovering original must keep the original visible.
-  translator.setTranslationVisible(state, true);
-  assert.equal(state.hoveringOriginal, true);
-  assert.equal(original.style.getPropertyValue('display'), '');
-  assert.equal(translated.hidden, true);
-
-  // Moving between inner elements inside the row does not prematurely restore (no flicker).
-  original.emit('mouseleave');
-  assert.equal(state.hoveringOriginal, true);
-  assert.equal(original.style.getPropertyValue('display'), '');
-  assert.equal(translated.hidden, true);
-
-  // Leaving the parent row restores the translation and clears min-height.
-  row.emit('mouseleave');
-  assert.equal(state.hoveringOriginal, false);
+  icon.emit('mouseenter');
+  assert.equal(body.children.length, 1);
+  const bubble = body.children[0];
+  assert.equal(bubble.className, 'discord-translator-original-tooltip');
   assert.equal(original.style.getPropertyValue('display'), 'none');
-  assert.equal(original.style.getPropertyValue('min-height'), '');
-  assert.equal(translated.hidden, false);
+  assert.equal(state.translatedElement.hidden, false);
+  const clonedOriginal = bubble.children[0].children[0];
+  assert.equal(clonedOriginal.id, '');
+  assert.equal(clonedOriginal.textContent, 'Original line 1\nOriginal line 2');
+  assert.equal(clonedOriginal.style.getPropertyValue('display'), '');
 
-  // Manual toggle to original clears min-height and prevents row leave from re-showing translation.
-  translated.emit('mouseenter');
-  assert.equal(original.style.getPropertyValue('min-height'), '65px');
+  // Leaving icon schedules hide timer; entering bubble cancels it and keeps bubble open.
+  icon.emit('mouseleave');
+  assert.equal(timers.size, 1);
+  bubble.emit('mouseenter');
+  assert.equal(timers.size, 0);
+  assert.equal(body.children.length, 1);
+
+  // Leaving bubble and letting timer fire removes the bubble.
+  bubble.emit('mouseleave');
+  assert.equal(timers.size, 1);
+  const pending = [...timers.values()][0];
+  timers.clear();
+  pending.fn();
+  assert.equal(body.children.length, 0);
+
+  // Re-open and verify toggling to originals closes the bubble immediately.
+  icon.emit('mouseenter');
+  assert.equal(body.children.length, 1);
   translator.setTranslationVisible(state, false);
-  assert.equal(original.style.getPropertyValue('min-height'), '');
-  row.emit('mouseleave');
-  assert.equal(original.style.getPropertyValue('display'), '');
-  assert.equal(translated.hidden, true);
+  assert.equal(body.children.length, 0);
+  assert.equal(translator.activeOriginalBubble, null);
 
-  // Re-show translation and verify restoreTranslation cleans up min-height and listeners.
+  // Re-show translation, open bubble, and verify cleanupTranslations removes it.
   translator.setTranslationVisible(state, true);
-  translated.emit('mouseenter');
-  assert.equal(original.style.getPropertyValue('min-height'), '65px');
-  translator.restoreTranslation(state, false);
-  assert.equal(original.style.getPropertyValue('min-height'), '');
-  assert.equal(translated.listeners.get('mouseenter').size, 0);
-  assert.equal(row.listeners.get('mouseleave').size, 0);
+  icon.emit('mouseenter');
+  assert.equal(body.children.length, 1);
+  translator.cleanupTranslations();
+  assert.equal(body.children.length, 0);
+  assert.equal(translator.activeOriginalBubble, null);
 });
 
 test('extractCleanText and filterFormattedText remove Discord DOM chrome and technical formatting', () => {
