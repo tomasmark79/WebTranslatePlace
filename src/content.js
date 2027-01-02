@@ -1403,33 +1403,39 @@ class DiscordTranslator {
       '[class*="repliedMessage"], ' +
       '[class*="repliedText"], ' +
       '[class*="embed"], ' +
-      'pre, code, ' +
+      '[class*="edited_"], ' +
+      'video, audio'
+    );
+  }
+
+  getPreserveSelector() {
+    return (
       '[class*="codeContainer"], ' +
       '[class*="codeBlock"], ' +
+      'pre, code, ' +
+      '[class*="emojiContainer"], ' +
+      'img[class*="emoji"], ' +
       '[class*="mention"], ' +
       '[class*="timestamp_"], ' +
-      '[class*="edited_"], ' +
-      'time, ' +
-      'video, audio, svg, ' +
-      'img:not([class*="emoji"])'
+      'time'
     );
   }
 
   /**
-   * Extract clean translatable text and preserve emojis (DOM nodes and Unicode)
+   * Extract clean translatable text while preserving code, mentions, timestamps, and emojis
    */
   extractTranslatablePayload(element) {
     if (typeof element?.cloneNode !== 'function') {
       return { text: this.extractCleanText(element), leading: [], trailing: [], inline: new Map() };
     }
     const clone = element.cloneNode(true);
-    const elementsToRemove = clone.querySelectorAll(this.getStripSelector());
-    elementsToRemove.forEach(el => el.remove());
+    clone.querySelectorAll(this.getStripSelector()).forEach(el => el.remove());
 
+    const preserveSelector = this.getPreserveSelector();
     const emojis = [];
-    const emojiNodes = clone.querySelectorAll?.('[class*="emojiContainer"], img[class*="emoji"]') || [];
-    emojiNodes.forEach(el => {
-      if (el.parentElement?.closest?.('[class*="emojiContainer"]')) return;
+    const preservedNodes = clone.querySelectorAll?.(preserveSelector) || [];
+    preservedNodes.forEach(el => {
+      if (el.parentElement?.closest?.(preserveSelector)) return;
       const idx = emojis.length;
       emojis.push({ type: 'node', node: el.cloneNode(true) });
       if (typeof el.replaceWith === 'function') {
@@ -1438,6 +1444,8 @@ class DiscordTranslator {
         el.remove();
       }
     });
+
+    clone.querySelectorAll?.('svg, img:not([class*="emoji"])')?.forEach(el => el.remove());
 
     let text = clone.textContent || '';
     text = text.replace(/(?:\p{Extended_Pictographic}(?:\uFE0F|\u200D\p{Extended_Pictographic}|\p{Emoji_Modifier})*)/gu, match => {
@@ -1924,7 +1932,7 @@ class ElementTranslator extends DiscordTranslator {
   }
 
   getStripSelector() {
-    return 'mx-reply, .mx_ReplyTile, .mx_ReplyChain, .mx_TextualBody_urlPreviews, .mx_LinkPreviewWidget, .mx_MTextBody_edited, [data-textual-body-annotation-wrapper] > button, pre, code, video, audio, svg, img:not([class*="emoji"])';
+    return 'mx-reply, .mx_ReplyTile, .mx_ReplyChain, .mx_TextualBody_urlPreviews, .mx_LinkPreviewWidget, .mx_MTextBody_edited, [data-textual-body-annotation-wrapper] > button, video, audio';
   }
 
   collectMessageGroups(allMessages) {

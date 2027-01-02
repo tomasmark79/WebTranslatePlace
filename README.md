@@ -106,11 +106,12 @@ message block; click again to toggle originals. Each message keeps its original
 text while translating and displays the completed translation in one step, avoiding
 layout shifts as words arrive. Hovering over a translated message
 temporarily reveals the original message until the pointer leaves, so formatting,
-links, code blocks, and mentions remain accessible. Emojis (both Discord custom/image
-emojis and Unicode emojis) are kept in place while only the surrounding text is
-translated. Formatted and technical content
-(code blocks, URLs, mentions, timestamps, `(edited)` markers, JSON, logs, stack
-traces, and table separators) is filtered out before translation. Selection
+links, code blocks, and mentions remain accessible. Inline code, code blocks,
+mentions, timestamps, and emojis (both Discord custom/image emojis and Unicode
+emojis) are kept intact in place while only the surrounding text is translated;
+messages containing only code or formatted/technical content are skipped.
+URLs, `(edited)` markers, JSON, logs, stack traces, and table separators are
+also filtered out before translation. Selection
 translation also works in Discord's composer.
 Double-click a translation icon to toggle automatic translation of new messages
 from that author (the clicked block is translated right away, and multiple authors

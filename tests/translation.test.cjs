@@ -1203,12 +1203,11 @@ test('extractCleanText and filterFormattedText remove Discord DOM chrome and tec
   };
   const el = { cloneNode: () => fakeClone };
   assert.equal(translator.extractCleanText(el), 'Hello world');
-  assert.equal(fakeClone.removed, 1);
-  const stripSelector = usedSelectors[0] || '';
-  for (const token of ['codeContainer', 'codeBlock', 'mention', 'timestamp_', 'edited_', 'time', 'svg']) {
-    assert.ok(stripSelector.includes(token), `Missing selector token: ${token}`);
+  assert.equal(fakeClone.removed, 2);
+  const allSelectors = usedSelectors.join(' ');
+  for (const token of ['codeContainer', 'codeBlock', 'mention', 'timestamp_', 'edited_', 'time', 'svg', 'emojiContainer']) {
+    assert.ok(allSelectors.includes(token), `Missing selector token: ${token}`);
   }
-  assert.ok(usedSelectors.some(sel => sel.includes('emojiContainer')));
 
   // Raw text filtering.
   const mixed = [
@@ -1328,6 +1327,89 @@ test('Unicode and Discord DOM emojis are preserved in place while only text is t
   await translator.translateSingleMessage(domMsg, 'emoji-dom', flag);
   assert.deepEqual(sent, ['Hello world']);
   assert.equal(renderText(translator.messageTranslations.get('emoji-dom').translatedElement), ':party: Ahoj světe');
+});
+
+test('inline code and code blocks are preserved intact without being translated', async () => {
+  const { context } = load([]);
+  const makeNode = (tag, text = '') => {
+    const el = fakeElement(tag);
+    el.textContent = text;
+    el.childNodes = [];
+    el.appendChild = child => { el.childNodes.push(child); return child; };
+    el.replaceChildren = () => { el.childNodes = []; };
+    el.cloneNode = () => makeNode(tag, el.textContent);
+    el.querySelectorAll = () => [];
+    return el;
+  };
+  context.document = {
+    createElement: tag => makeNode(tag.toUpperCase()),
+    createTextNode: text => ({ nodeType: 3, textContent: text })
+  };
+  const renderText = node => node.childNodes.map(c =>
+    c.nodeType === 3 ? c.textContent : `<code>${c.textContent}</code>`
+  ).join('');
+
+  const translator = Object.create(context.Translator.prototype);
+  const sent = [];
+  Object.assign(translator, {
+    isActive: true, stateRevision: 0, context: { isInvalid: false },
+    messageTranslations: new Map(), translationCache: new Map(),
+    TRANSLATION_CLASS: 'discord-translator-translation',
+    FLAG_CONTAINER_CLASS: 'discord-translator-flag-container',
+    isMessageBeingEdited: () => false,
+    setFlagStatus() {},
+    translateText: async text => {
+      sent.push(text);
+      return 'No, zdá se, že ano, stačí zkopírovat sekci ⟦0⟧ z ⟦1⟧ do ⟦2⟧ a je to.';
+    }
+  });
+
+  const codeTexts = ['[clender]', '~/.local/state/noctalia/settings.toml', '~/.local/state/pollen/pollen.toml'];
+  const codeNodes = codeTexts.map(t => {
+    const node = makeNode('CODE', t);
+    node.replaceWith = token => {
+      clone.textContent = clone.textContent.replace(t, token);
+    };
+    return node;
+  });
+  const clone = {
+    textContent: `nvm, apparently it is, just copy the ${codeTexts[0]} section from ${codeTexts[1]} to ${codeTexts[2]} and voila.`,
+    querySelectorAll(selector) {
+      if (selector.includes('codeContainer')) return codeNodes;
+      return [];
+    }
+  };
+  const parent = makeNode('DIV');
+  const msg = {
+    isConnected: true,
+    parentElement: parent,
+    tagName: 'DIV',
+    className: 'markup',
+    style: { cssText: '', getPropertyValue: () => '', getPropertyPriority: () => '', setProperty() {}, removeProperty() {} },
+    textContent: clone.textContent,
+    cloneNode: () => clone
+  };
+  const flag = makeNode('BUTTON');
+  await translator.translateSingleMessage(msg, 'code-inline', flag);
+  assert.deepEqual(sent, ['nvm, apparently it is, just copy the ⟦0⟧ section from ⟦1⟧ to ⟦2⟧ and voila.']);
+  assert.equal(
+    renderText(translator.messageTranslations.get('code-inline').translatedElement),
+    'No, zdá se, že ano, stačí zkopírovat sekci <code>[clender]</code> z <code>~/.local/state/noctalia/settings.toml</code> do <code>~/.local/state/pollen/pollen.toml</code> a je to.'
+  );
+
+  // Code-only message (no surrounding prose) produces empty text and is skipped.
+  const onlyCodeClone = {
+    textContent: 'const x = 1;',
+    querySelectorAll(selector) {
+      if (selector.includes('codeContainer')) {
+        const pre = makeNode('PRE', 'const x = 1;');
+        pre.replaceWith = token => { onlyCodeClone.textContent = token; };
+        return [pre];
+      }
+      return [];
+    }
+  };
+  assert.equal(translator.extractCleanText({ cloneNode: () => onlyCodeClone }), '');
 });
 
 test('ElementTranslator disables auto-translate and keeps channel toolbar untouched', () => {
