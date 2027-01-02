@@ -1160,10 +1160,18 @@ test('hovering a translated message reveals original after 1s timeout and restor
 
   // Hovering full 1s reveals original while keeping showingTranslation = true.
   translated.emit('mouseenter');
+  // Calling setTranslationVisible with the same state (as rescans do) must not cancel the pending timer.
+  translator.setTranslationVisible(state, true);
+  assert.equal(timers.size, 1);
   const pending = [...timers.values()][0];
   timers.clear();
   pending.fn();
   assert.equal(state.showingTranslation, true);
+  assert.equal(state.hoveringOriginal, true);
+  assert.equal(original.style.getPropertyValue('display'), '');
+  assert.equal(translated.hidden, true);
+  // Rescanning while hovering original must keep the original visible.
+  translator.setTranslationVisible(state, true);
   assert.equal(state.hoveringOriginal, true);
   assert.equal(original.style.getPropertyValue('display'), '');
   assert.equal(translated.hidden, true);

@@ -775,7 +775,7 @@ class DiscordTranslator {
       // above the viewport. Translated originals themselves have display:none.
       const anchor = messages.find(element => {
         const state = this.messageTranslations.get(this.getMessageId(element));
-        return this.isElementVisible(state?.showingTranslation ? state.translatedElement : element);
+        return this.isElementVisible((state?.showingTranslation && !state.hoveringOriginal) ? state.translatedElement : element);
       });
       if (!group && !anchor) continue;
       if (!group) {
@@ -797,7 +797,9 @@ class DiscordTranslator {
         const state = this.messageTranslations.get(this.getMessageId(element));
         if (state) {
           state.icon = group.icon;
-          this.setTranslationVisible(state, group.showingTranslation);
+          if (state.showingTranslation !== group.showingTranslation) {
+            this.setTranslationVisible(state, group.showingTranslation);
+          }
         }
       }
       this.refreshGroupIcon(group);
@@ -1608,13 +1610,17 @@ class DiscordTranslator {
   setTranslationVisible(state, showTranslation) {
     const group = state.icon?.translationGroup;
     if (group) showTranslation = group.showingTranslation;
-    if (state.hoverTimer !== null && state.hoverTimer !== undefined) {
-      clearTimeout(state.hoverTimer);
-      state.hoverTimer = null;
+    if (state.showingTranslation !== showTranslation) {
+      if (state.hoverTimer !== null && state.hoverTimer !== undefined) {
+        clearTimeout(state.hoverTimer);
+        state.hoverTimer = null;
+      }
+      state.hoveringOriginal = false;
     }
-    state.hoveringOriginal = false;
-    this.applyTranslationDisplay(state, showTranslation);
     state.showingTranslation = showTranslation;
+    if (!state.hoveringOriginal) {
+      this.applyTranslationDisplay(state, showTranslation);
+    }
     if (group) {
       this.refreshGroupIcon(group);
       return;
@@ -1862,7 +1868,9 @@ class ElementTranslator extends DiscordTranslator {
         const state = this.messageTranslations.get(this.getMessageId(element));
         if (state) {
           state.icon = group.icon;
-          this.setTranslationVisible(state, group.showingTranslation);
+          if (state.showingTranslation !== group.showingTranslation) {
+            this.setTranslationVisible(state, group.showingTranslation);
+          }
         }
       }
       this.refreshGroupIcon(group);
