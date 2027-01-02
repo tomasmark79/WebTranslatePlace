@@ -1097,7 +1097,7 @@ test('persisted auto-translate authors survive Discord reload via storage.local'
   assert.deepEqual({ ...stored.discordAutoTranslateAuthors }, {});
 });
 
-test('hovering a translated message reveals original immediately and restores on leave', () => {
+test('hovering a translated message reveals original immediately, holds min-height, and restores on row leave', () => {
   const { context } = load([]);
   const makeEventEl = tag => {
     const el = fakeElement(tag);
@@ -1122,7 +1122,11 @@ test('hovering a translated message reveals original immediately and restores on
   row.insertBefore(original);
 
   context.document = {
-    createElement: tag => makeEventEl(tag.toUpperCase())
+    createElement: tag => {
+      const el = makeEventEl(tag.toUpperCase());
+      el.getBoundingClientRect = () => ({ height: 64.2 });
+      return el;
+    }
   };
 
   const translator = Object.create(context.Translator.prototype);
@@ -1134,15 +1138,16 @@ test('hovering a translated message reveals original immediately and restores on
     isMessageBeingEdited: () => false
   });
 
-  translator.displaySingleTranslation(original, 'Ahoj světe', 'msg-1', null);
+  translator.displaySingleTranslation(original, 'Ahoj světe\ndruhý řádek', 'msg-1', null);
   const state = translator.messageTranslations.get('msg-1');
   const translated = state.translatedElement;
 
-  // Hovering immediately reveals original while keeping showingTranslation = true.
+  // Hovering immediately reveals original, holds translated height, and keeps showingTranslation = true.
   translated.emit('mouseenter');
   assert.equal(state.showingTranslation, true);
   assert.equal(state.hoveringOriginal, true);
   assert.equal(original.style.getPropertyValue('display'), '');
+  assert.equal(original.style.getPropertyValue('min-height'), '65px');
   assert.equal(translated.hidden, true);
   // Rescanning while hovering original must keep the original visible.
   translator.setTranslationVisible(state, true);
@@ -1150,30 +1155,35 @@ test('hovering a translated message reveals original immediately and restores on
   assert.equal(original.style.getPropertyValue('display'), '');
   assert.equal(translated.hidden, true);
 
-  // Leaving the original restores the translation.
+  // Moving between inner elements inside the row does not prematurely restore (no flicker).
   original.emit('mouseleave');
-  assert.equal(state.hoveringOriginal, false);
-  assert.equal(original.style.getPropertyValue('display'), 'none');
-  assert.equal(translated.hidden, false);
-
-  // Leaving the parent row also restores the translation.
-  translated.emit('mouseenter');
-  assert.equal(original.style.getPropertyValue('display'), '');
-  row.emit('mouseleave');
-  assert.equal(original.style.getPropertyValue('display'), 'none');
-  assert.equal(translated.hidden, false);
-
-  // Manual toggle to original prevents hover leave from re-showing translation.
-  translator.setTranslationVisible(state, false);
-  original.emit('mouseleave');
+  assert.equal(state.hoveringOriginal, true);
   assert.equal(original.style.getPropertyValue('display'), '');
   assert.equal(translated.hidden, true);
 
-  // Re-show translation and verify restoreTranslation cleans up listeners.
+  // Leaving the parent row restores the translation and clears min-height.
+  row.emit('mouseleave');
+  assert.equal(state.hoveringOriginal, false);
+  assert.equal(original.style.getPropertyValue('display'), 'none');
+  assert.equal(original.style.getPropertyValue('min-height'), '');
+  assert.equal(translated.hidden, false);
+
+  // Manual toggle to original clears min-height and prevents row leave from re-showing translation.
+  translated.emit('mouseenter');
+  assert.equal(original.style.getPropertyValue('min-height'), '65px');
+  translator.setTranslationVisible(state, false);
+  assert.equal(original.style.getPropertyValue('min-height'), '');
+  row.emit('mouseleave');
+  assert.equal(original.style.getPropertyValue('display'), '');
+  assert.equal(translated.hidden, true);
+
+  // Re-show translation and verify restoreTranslation cleans up min-height and listeners.
   translator.setTranslationVisible(state, true);
+  translated.emit('mouseenter');
+  assert.equal(original.style.getPropertyValue('min-height'), '65px');
   translator.restoreTranslation(state, false);
+  assert.equal(original.style.getPropertyValue('min-height'), '');
   assert.equal(translated.listeners.get('mouseenter').size, 0);
-  assert.equal(original.listeners.get('mouseleave').size, 0);
   assert.equal(row.listeners.get('mouseleave').size, 0);
 });
 

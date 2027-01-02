@@ -1622,6 +1622,9 @@ class DiscordTranslator {
       showingTranslation: false,
       complete,
       hoveringOriginal: false,
+      hoverMinHeightApplied: false,
+      hoverPrevMinHeight: '',
+      hoverPrevMinHeightPriority: '',
       hoverCleanup: null,
       timestamp: Date.now()
     };
@@ -1644,6 +1647,16 @@ class DiscordTranslator {
     }
   }
 
+  clearHoverMinHeight(state) {
+    if (!state?.hoverMinHeightApplied) return;
+    if (state.hoverPrevMinHeight) {
+      state.element.style.setProperty('min-height', state.hoverPrevMinHeight, state.hoverPrevMinHeightPriority);
+    } else {
+      state.element.style.removeProperty('min-height');
+    }
+    state.hoverMinHeightApplied = false;
+  }
+
   attachOriginalHoverPreview(state) {
     if (typeof state.translatedElement.addEventListener !== 'function' ||
         typeof state.element.addEventListener !== 'function') {
@@ -1654,12 +1667,21 @@ class DiscordTranslator {
           !state.translatedElement.isConnected || this.isMessageBeingEdited(state.element)) {
         return;
       }
+      // Hold the translated height while previewing original so multi-line messages don't shrink & flicker.
+      const rect = state.translatedElement.getBoundingClientRect?.();
+      if (rect && rect.height > 0 && !state.hoverMinHeightApplied) {
+        state.hoverPrevMinHeight = state.element.style.getPropertyValue('min-height');
+        state.hoverPrevMinHeightPriority = state.element.style.getPropertyPriority('min-height');
+        state.element.style.setProperty('min-height', `${Math.ceil(rect.height)}px`);
+        state.hoverMinHeightApplied = true;
+      }
       state.hoveringOriginal = true;
       this.applyTranslationDisplay(state, false);
     };
     const restoreTranslated = () => {
       if (!state.hoveringOriginal) return;
       state.hoveringOriginal = false;
+      this.clearHoverMinHeight(state);
       if (state.showingTranslation && state.element.isConnected &&
           state.translatedElement.isConnected && !this.isMessageBeingEdited(state.element)) {
         this.applyTranslationDisplay(state, true);
@@ -1669,27 +1691,19 @@ class DiscordTranslator {
       if (!state.showingTranslation || state.hoveringOriginal) return;
       revealOriginal();
     };
-    const onOriginalLeave = () => {
-      restoreTranslated();
-    };
-
-    state.translatedElement.addEventListener('mouseenter', onTranslatedEnter);
-    state.element.addEventListener('mouseleave', onOriginalLeave);
 
     const row = state.element.closest?.('[id^="chat-messages-"]') || state.element.parentElement;
-    const attachRow = row && row !== state.element && row !== state.translatedElement &&
-      typeof row.addEventListener === 'function';
-    if (attachRow) {
-      row.addEventListener('mouseleave', restoreTranslated);
-    }
+    const leaveTarget = (row && row !== state.element && row !== state.translatedElement &&
+      typeof row.addEventListener === 'function') ? row : state.element;
+
+    state.translatedElement.addEventListener('mouseenter', onTranslatedEnter);
+    leaveTarget.addEventListener('mouseleave', restoreTranslated);
 
     state.hoverCleanup = () => {
       state.hoveringOriginal = false;
+      this.clearHoverMinHeight(state);
       state.translatedElement.removeEventListener?.('mouseenter', onTranslatedEnter);
-      state.element.removeEventListener?.('mouseleave', onOriginalLeave);
-      if (attachRow) {
-        row.removeEventListener?.('mouseleave', restoreTranslated);
-      }
+      leaveTarget.removeEventListener?.('mouseleave', restoreTranslated);
     };
   }
 
@@ -1724,6 +1738,7 @@ class DiscordTranslator {
     if (group) showTranslation = group.showingTranslation;
     if (state.showingTranslation !== showTranslation) {
       state.hoveringOriginal = false;
+      this.clearHoverMinHeight(state);
     }
     state.showingTranslation = showTranslation;
     if (!state.hoveringOriginal) {
