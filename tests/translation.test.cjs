@@ -1412,6 +1412,39 @@ test('inline code and code blocks are preserved intact without being translated'
   assert.equal(translator.extractCleanText({ cloneNode: () => onlyCodeClone }), '');
 });
 
+test('getCurrentChannelId handles guild/DM URLs and switching channels preserves Auto toggle and icons', async () => {
+  const header = fakeElement('SECTION');
+  const toolbar = fakeElement('DIV');
+  header.insertBefore(toolbar);
+  const h = autoTranslateDiscord([
+    ['Hello in guild', true, { author: 'Alice', authorId: '111', numId: 100 }]
+  ], toolbar);
+  h.context.document.hidden = false;
+
+  // Guild and DM URL detection.
+  h.setChannel('200');
+  assert.equal(h.translator.getCurrentChannelId(), '200');
+  h.context.window = { location: { pathname: '/channels/@me/300' } };
+  assert.equal(h.translator.getCurrentChannelId(), '300');
+
+  // Auto toggle is inserted as sibling before toolbar inside header (outside React toolbar children).
+  await h.translator.processMessageBatch();
+  assert.equal(h.translator.channelAutoToggle.parentElement, header);
+  assert.equal(header.children[0], h.translator.channelAutoToggle);
+  assert.equal(header.children[1], toolbar);
+  assert.equal(toolbar.children.length, 0);
+
+  // Subsequent scan in same channel does not trigger channel change reset.
+  assert.equal(h.translator.checkChannelChange(), false);
+
+  // Switching to a new channel cleanly re-injects both Auto toggle and message icons.
+  h.context.window = { location: { pathname: '/channels/1/400' } };
+  await h.translator.processMessageBatch();
+  assert.equal(h.translator.currentChannelId, '400');
+  assert.equal(h.translator.channelAutoToggle.parentElement, header);
+  assert.equal(h.translator.messageGroups.size, 1);
+});
+
 test('ElementTranslator disables auto-translate and keeps channel toolbar untouched', () => {
   const { context } = load([]);
   let queried = false;

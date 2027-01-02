@@ -547,6 +547,7 @@ class DiscordTranslator {
     this.onAvatarClick ??= event => this.handleAvatarClick(event);
     document.addEventListener('click', this.onAvatarClick, true);
     window.addEventListener('resize', this.onPageChange, { passive: true });
+    window.addEventListener('popstate', this.onPageChange);
     this.updateVisibility();
   }
 
@@ -564,7 +565,7 @@ class DiscordTranslator {
   }
 
   mutationTouchesMessages(record) {
-    const selector = this.mutationSelector || '[class*="markup"], [id^="chat-messages-"], [id^="message-content-"]';
+    const selector = this.mutationSelector || '[class*="markup"], [id^="chat-messages-"], [id^="message-content-"], section[class*="title_"], [class*="toolbar_"]';
     const ownSelector = [this.FLAG_CONTAINER_CLASS, this.TRANSLATION_CLASS, this.CHANNEL_TOGGLE_CLASS]
       .filter(Boolean).map(cls => `.${cls}`).join(', ');
     const element = record.target.nodeType === 1 ? record.target : record.target.parentElement;
@@ -611,6 +612,7 @@ class DiscordTranslator {
     document.removeEventListener('visibilitychange', this.onVisibilityChange);
     document.removeEventListener('click', this.onAvatarClick, true);
     window.removeEventListener('resize', this.onPageChange);
+    window.removeEventListener('popstate', this.onPageChange);
   }
 
   cacheTranslation(text, translation) {
@@ -680,19 +682,21 @@ class DiscordTranslator {
    * Get current Discord channel ID from URL or DOM
    */
   getCurrentChannelId() {
-    // Method 1: From URL (most reliable)
-    const urlMatch = window.location.pathname.match(/\/channels\/(\d+)\/(\d+)/);
+    // Method 1: From URL (guild channels and DMs)
+    const urlMatch = window.location.pathname.match(/\/channels\/(?:@me|\d+)\/(\d+)/);
     if (urlMatch) {
-      return urlMatch[2]; // Return channel ID (second number)
+      return urlMatch[1]; // Return channel ID
     }
 
-    // Method 2: From DOM - look for channel name element
-    const channelName = document.querySelector('[class*="title"]');
+    // Method 2: From DOM heading only (avoid matching injected toolbar button text)
+    const channelName = document.querySelector(
+      'section[class*="title_"] h1, section[class*="title_"] h2, [class*="title_"] h1, [class*="title_"] h2'
+    );
     if (channelName) {
       return `channel-${this.simpleHash(channelName.textContent)}`;
     }
 
-    return 'unknown-channel';
+    return window.location.pathname || 'unknown-channel';
   }
 
   /**
@@ -874,8 +878,10 @@ class DiscordTranslator {
       });
       this.channelAutoToggle = button;
     }
-    if (this.channelAutoToggle.parentElement !== toolbar || !this.channelAutoToggle.isConnected) {
-      toolbar.insertBefore(this.channelAutoToggle, toolbar.firstChild);
+    const targetParent = toolbar.parentElement || toolbar;
+    const referenceNode = toolbar.parentElement ? toolbar : toolbar.firstChild;
+    if (this.channelAutoToggle.parentElement !== targetParent || !this.channelAutoToggle.isConnected) {
+      targetParent.insertBefore(this.channelAutoToggle, referenceNode);
     }
     this.refreshChannelAutoToggle();
   }
