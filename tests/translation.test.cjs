@@ -1097,17 +1097,8 @@ test('persisted auto-translate authors survive Discord reload via storage.local'
   assert.deepEqual({ ...stored.discordAutoTranslateAuthors }, {});
 });
 
-test('hovering a translated message reveals original after 1s timeout and restores on leave', () => {
+test('hovering a translated message reveals original immediately and restores on leave', () => {
   const { context } = load([]);
-  const timers = new Map();
-  let nextTimerId = 1;
-  context.setTimeout = (fn, ms) => {
-    const id = nextTimerId++;
-    timers.set(id, { fn, ms });
-    return id;
-  };
-  context.clearTimeout = id => { timers.delete(id); };
-
   const makeEventEl = tag => {
     const el = fakeElement(tag);
     el.listeners = new Map();
@@ -1147,25 +1138,8 @@ test('hovering a translated message reveals original after 1s timeout and restor
   const state = translator.messageTranslations.get('msg-1');
   const translated = state.translatedElement;
 
-  // Hover starts a 1000ms timer; original stays hidden before timeout fires.
+  // Hovering immediately reveals original while keeping showingTranslation = true.
   translated.emit('mouseenter');
-  assert.equal(timers.size, 1);
-  assert.equal([...timers.values()][0].ms, 1000);
-  assert.equal(original.style.getPropertyValue('display'), 'none');
-  assert.equal(translated.hidden, false);
-
-  // Leaving before 1s cancels the timer.
-  translated.emit('mouseleave');
-  assert.equal(timers.size, 0);
-
-  // Hovering full 1s reveals original while keeping showingTranslation = true.
-  translated.emit('mouseenter');
-  // Calling setTranslationVisible with the same state (as rescans do) must not cancel the pending timer.
-  translator.setTranslationVisible(state, true);
-  assert.equal(timers.size, 1);
-  const pending = [...timers.values()][0];
-  timers.clear();
-  pending.fn();
   assert.equal(state.showingTranslation, true);
   assert.equal(state.hoveringOriginal, true);
   assert.equal(original.style.getPropertyValue('display'), '');
@@ -1184,9 +1158,6 @@ test('hovering a translated message reveals original after 1s timeout and restor
 
   // Leaving the parent row also restores the translation.
   translated.emit('mouseenter');
-  const pendingRow = [...timers.values()][0];
-  timers.clear();
-  pendingRow.fn();
   assert.equal(original.style.getPropertyValue('display'), '');
   row.emit('mouseleave');
   assert.equal(original.style.getPropertyValue('display'), 'none');
@@ -1198,12 +1169,9 @@ test('hovering a translated message reveals original after 1s timeout and restor
   assert.equal(original.style.getPropertyValue('display'), '');
   assert.equal(translated.hidden, true);
 
-  // Re-show translation, start timer, and verify restoreTranslation cleans up timer & listeners.
+  // Re-show translation and verify restoreTranslation cleans up listeners.
   translator.setTranslationVisible(state, true);
-  translated.emit('mouseenter');
-  assert.equal(timers.size, 1);
   translator.restoreTranslation(state, false);
-  assert.equal(timers.size, 0);
   assert.equal(translated.listeners.get('mouseenter').size, 0);
   assert.equal(original.listeners.get('mouseleave').size, 0);
   assert.equal(row.listeners.get('mouseleave').size, 0);

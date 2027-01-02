@@ -104,7 +104,7 @@ API; browser-granted site restrictions still apply.
 For the additional Discord feature, click a translation icon to translate its
 message block; click again to toggle originals. Each message keeps its original
 text while translating and displays the completed translation in one step, avoiding
-layout shifts as words arrive. Hovering over a translated message for 1 second
+layout shifts as words arrive. Hovering over a translated message
 temporarily reveals the original message until the pointer leaves, so formatting,
 links, code blocks, and mentions remain accessible. Emojis (both Discord custom/image
 emojis and Unicode emojis) are kept in place while only the surrounding text is

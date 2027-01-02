@@ -32,7 +32,6 @@ const CONFIG = {
   // Translation settings
   UPDATE_DEBOUNCE_MS: 150,            // Coalesce message/scroll changes
   DBLCLICK_DELAY_MS: 220,             // Distinguish single-click from double-click on Discord icons
-  HOVER_ORIGINAL_DELAY_MS: 1000,      // Delay before hovering a translated message reveals original
   MAX_CACHE_ENTRIES: 200,             // Bound retained translations per tab
   TRANSLATION_API_URL: 'http://127.0.0.1:5001', // Default; overridden by extension settings
   TRANSLATION_TIMEOUT_MS: 15 * 60 * 1000, // Total timeout including queue time
@@ -1622,7 +1621,6 @@ class DiscordTranslator {
       icon: flagIcon,
       showingTranslation: false,
       complete,
-      hoverTimer: null,
       hoveringOriginal: false,
       hoverCleanup: null,
       timestamp: Date.now()
@@ -1651,14 +1649,7 @@ class DiscordTranslator {
         typeof state.element.addEventListener !== 'function') {
       return;
     }
-    const clearTimer = () => {
-      if (state.hoverTimer !== null) {
-        clearTimeout(state.hoverTimer);
-        state.hoverTimer = null;
-      }
-    };
     const revealOriginal = () => {
-      state.hoverTimer = null;
       if (!state.showingTranslation || !state.element.isConnected ||
           !state.translatedElement.isConnected || this.isMessageBeingEdited(state.element)) {
         return;
@@ -1667,7 +1658,6 @@ class DiscordTranslator {
       this.applyTranslationDisplay(state, false);
     };
     const restoreTranslated = () => {
-      clearTimer();
       if (!state.hoveringOriginal) return;
       state.hoveringOriginal = false;
       if (state.showingTranslation && state.element.isConnected &&
@@ -1677,18 +1667,13 @@ class DiscordTranslator {
     };
     const onTranslatedEnter = () => {
       if (!state.showingTranslation || state.hoveringOriginal) return;
-      clearTimer();
-      state.hoverTimer = setTimeout(revealOriginal, CONFIG.HOVER_ORIGINAL_DELAY_MS);
-    };
-    const onTranslatedLeave = () => {
-      clearTimer();
+      revealOriginal();
     };
     const onOriginalLeave = () => {
       restoreTranslated();
     };
 
     state.translatedElement.addEventListener('mouseenter', onTranslatedEnter);
-    state.translatedElement.addEventListener('mouseleave', onTranslatedLeave);
     state.element.addEventListener('mouseleave', onOriginalLeave);
 
     const row = state.element.closest?.('[id^="chat-messages-"]') || state.element.parentElement;
@@ -1699,10 +1684,8 @@ class DiscordTranslator {
     }
 
     state.hoverCleanup = () => {
-      clearTimer();
       state.hoveringOriginal = false;
       state.translatedElement.removeEventListener?.('mouseenter', onTranslatedEnter);
-      state.translatedElement.removeEventListener?.('mouseleave', onTranslatedLeave);
       state.element.removeEventListener?.('mouseleave', onOriginalLeave);
       if (attachRow) {
         row.removeEventListener?.('mouseleave', restoreTranslated);
@@ -1740,10 +1723,6 @@ class DiscordTranslator {
     const group = state.icon?.translationGroup;
     if (group) showTranslation = group.showingTranslation;
     if (state.showingTranslation !== showTranslation) {
-      if (state.hoverTimer !== null && state.hoverTimer !== undefined) {
-        clearTimeout(state.hoverTimer);
-        state.hoverTimer = null;
-      }
       state.hoveringOriginal = false;
     }
     state.showingTranslation = showTranslation;
