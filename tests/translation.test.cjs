@@ -996,7 +996,7 @@ test('channel Auto toggle injects once, ignores existing/older messages, queues 
   assert.deepEqual(h.calls, ['New 1', 'New 2']);
 });
 
-test('channel change and disabling translator reset both auto-translate modes', async () => {
+test('channel change and disabling translator reset channel Auto while keeping persisted authors with fresh baselines', async () => {
   const toolbar = fakeElement();
   const h = autoTranslateDiscord([
     ['Alice msg', true, { author: 'Alice', authorId: '111', numId: 100 }]
@@ -1009,22 +1009,246 @@ test('channel change and disabling translator reset both auto-translate modes', 
   await h.translator.toggleAuthorAutoTranslate(group);
   assert.equal(h.translator.autoTranslateChannel, true);
   assert.equal(h.translator.autoTranslateAuthors.size, 1);
+  assert.deepEqual(h.calls, ['Alice msg']);
 
+  // Switching channel resets channel toggle but preserves Alice with a cleared baseline.
   h.setChannel('200');
   assert.equal(h.translator.checkChannelChange(), true);
   assert.equal(h.translator.autoTranslateChannel, false);
-  assert.equal(h.translator.autoTranslateAuthors.size, 0);
   assert.equal(h.translator.channelAutoToggle, null);
+  assert.equal(h.translator.autoTranslateAuthors.has('user:111'), true);
+  assert.equal(h.translator.autoTranslateAuthors.get('user:111').seenIds, null);
 
-  // Re-enable and verify setActive(false) also resets.
+  // In the new channel, Alice's existing message is not translated, only new ones are.
+  h.messages.length = 0;
+  h.rows.length = 0;
+  h.add('Alice existing in ch2', true, { author: 'Alice', authorId: '111', numId: 500 });
+  await h.translator.addGroupedFlagIcons(h.messages);
+  await flushMicrotasks();
+  assert.deepEqual(h.calls, ['Alice msg']);
+  assert.equal(h.translator.autoTranslateAuthors.get('user:111').maxNumericId, 500n);
+
+  h.add('Alice new in ch2', true, { author: 'Alice', authorId: '111', numId: 501 });
+  await h.translator.addGroupedFlagIcons(h.messages);
+  await flushMicrotasks();
+  assert.deepEqual(h.calls, ['Alice msg', 'Alice new in ch2']);
+
+  // Disabling translator also resets channel Auto while preserving persisted authors.
   h.translator.ensureChannelAutoToggle();
   h.translator.toggleChannelAutoTranslate();
-  h.translator.autoTranslateAuthors.set('user:111', { label: 'Alice', maxNumericId: 100n, seenIds: new Set() });
   h.translator.stopProcessing = () => {};
   h.translator.setActive(false);
   assert.equal(h.translator.autoTranslateChannel, false);
-  assert.equal(h.translator.autoTranslateAuthors.size, 0);
   assert.equal(h.translator.channelAutoToggle, null);
+  assert.equal(h.translator.autoTranslateAuthors.has('user:111'), true);
+  assert.equal(h.translator.autoTranslateAuthors.get('user:111').seenIds, null);
+});
+
+test('persisted auto-translate authors survive Discord reload via storage.local', async () => {
+  const stored = {};
+  const toolbar = fakeElement();
+  const h = autoTranslateDiscord([
+    ['Alice first', true, { author: 'Alice', authorId: '111', numId: 100 }]
+  ], toolbar);
+  Object.assign(h.context[apiNamespace], {
+    runtime: { id: 'test' },
+    storage: {
+      local: {
+        get: async keys => {
+          const result = {};
+          for (const key of Array.isArray(keys) ? keys : [keys]) {
+            if (key in stored) result[key] = stored[key];
+          }
+          return result;
+        },
+        set: async values => { Object.assign(stored, values); }
+      }
+    }
+  });
+
+  await h.translator.addGroupedFlagIcons(h.messages);
+  const group = h.translator.messageGroups.get(h.rows[0]);
+  await h.translator.toggleAuthorAutoTranslate(group);
+  await flushMicrotasks();
+  assert.deepEqual({ ...stored.discordAutoTranslateAuthors }, { 'user:111': 'Alice' });
+
+  // Simulate reload with a fresh translator instance sharing the same storage.
+  const reloaded = autoTranslateDiscord([
+    ['Alice existing', true, { author: 'Alice', authorId: '111', numId: 200 }]
+  ]);
+  Object.assign(reloaded.context[apiNamespace], h.context[apiNamespace]);
+  await reloaded.translator.checkState();
+  assert.equal(reloaded.translator.autoTranslateAuthors.has('user:111'), true);
+
+  await reloaded.translator.addGroupedFlagIcons(reloaded.messages);
+  await flushMicrotasks();
+  assert.deepEqual(reloaded.calls, []);
+  const reloadedGroup = reloaded.translator.messageGroups.get(reloaded.rows[0]);
+  assert.equal(reloadedGroup.icon.classList.contains('auto-translate-active'), true);
+
+  reloaded.add('Alice after reload', true, { author: 'Alice', authorId: '111', numId: 201 });
+  await reloaded.translator.addGroupedFlagIcons(reloaded.messages);
+  await flushMicrotasks();
+  assert.deepEqual(reloaded.calls, ['Alice after reload']);
+
+  // Toggling off removes Alice from storage.
+  await reloaded.translator.toggleAuthorAutoTranslate(reloadedGroup);
+  await flushMicrotasks();
+  assert.deepEqual({ ...stored.discordAutoTranslateAuthors }, {});
+});
+
+test('hovering a translated message reveals original after 1s timeout and restores on leave', () => {
+  const { context } = load([]);
+  const timers = new Map();
+  let nextTimerId = 1;
+  context.setTimeout = (fn, ms) => {
+    const id = nextTimerId++;
+    timers.set(id, { fn, ms });
+    return id;
+  };
+  context.clearTimeout = id => { timers.delete(id); };
+
+  const makeEventEl = tag => {
+    const el = fakeElement(tag);
+    el.listeners = new Map();
+    el.addEventListener = (type, fn) => {
+      if (!el.listeners.has(type)) el.listeners.set(type, new Set());
+      el.listeners.get(type).add(fn);
+    };
+    el.removeEventListener = (type, fn) => {
+      el.listeners.get(type)?.delete(fn);
+    };
+    el.emit = type => {
+      for (const fn of [...(el.listeners.get(type) || [])]) fn();
+    };
+    return el;
+  };
+
+  const row = makeEventEl('DIV');
+  const original = makeEventEl('DIV');
+  original.textContent = 'Hello world';
+  original.closest = selector => selector === '[id^="chat-messages-"]' ? row : null;
+  row.insertBefore(original);
+
+  context.document = {
+    createElement: tag => makeEventEl(tag.toUpperCase())
+  };
+
+  const translator = Object.create(context.Translator.prototype);
+  Object.assign(translator, {
+    context: { isInvalid: false },
+    messageTranslations: new Map(),
+    TRANSLATION_CLASS: 'discord-translator-translation',
+    FLAG_CONTAINER_CLASS: 'discord-translator-flag-container',
+    isMessageBeingEdited: () => false
+  });
+
+  translator.displaySingleTranslation(original, 'Ahoj světe', 'msg-1', null);
+  const state = translator.messageTranslations.get('msg-1');
+  const translated = state.translatedElement;
+
+  // Hover starts a 1000ms timer; original stays hidden before timeout fires.
+  translated.emit('mouseenter');
+  assert.equal(timers.size, 1);
+  assert.equal([...timers.values()][0].ms, 1000);
+  assert.equal(original.style.getPropertyValue('display'), 'none');
+  assert.equal(translated.hidden, false);
+
+  // Leaving before 1s cancels the timer.
+  translated.emit('mouseleave');
+  assert.equal(timers.size, 0);
+
+  // Hovering full 1s reveals original while keeping showingTranslation = true.
+  translated.emit('mouseenter');
+  const pending = [...timers.values()][0];
+  timers.clear();
+  pending.fn();
+  assert.equal(state.showingTranslation, true);
+  assert.equal(state.hoveringOriginal, true);
+  assert.equal(original.style.getPropertyValue('display'), '');
+  assert.equal(translated.hidden, true);
+
+  // Leaving the original restores the translation.
+  original.emit('mouseleave');
+  assert.equal(state.hoveringOriginal, false);
+  assert.equal(original.style.getPropertyValue('display'), 'none');
+  assert.equal(translated.hidden, false);
+
+  // Leaving the parent row also restores the translation.
+  translated.emit('mouseenter');
+  const pendingRow = [...timers.values()][0];
+  timers.clear();
+  pendingRow.fn();
+  assert.equal(original.style.getPropertyValue('display'), '');
+  row.emit('mouseleave');
+  assert.equal(original.style.getPropertyValue('display'), 'none');
+  assert.equal(translated.hidden, false);
+
+  // Manual toggle to original prevents hover leave from re-showing translation.
+  translator.setTranslationVisible(state, false);
+  original.emit('mouseleave');
+  assert.equal(original.style.getPropertyValue('display'), '');
+  assert.equal(translated.hidden, true);
+
+  // Re-show translation, start timer, and verify restoreTranslation cleans up timer & listeners.
+  translator.setTranslationVisible(state, true);
+  translated.emit('mouseenter');
+  assert.equal(timers.size, 1);
+  translator.restoreTranslation(state, false);
+  assert.equal(timers.size, 0);
+  assert.equal(translated.listeners.get('mouseenter').size, 0);
+  assert.equal(original.listeners.get('mouseleave').size, 0);
+  assert.equal(row.listeners.get('mouseleave').size, 0);
+});
+
+test('extractCleanText and filterFormattedText remove Discord DOM chrome and technical formatting', () => {
+  const { context } = load([]);
+  const translator = Object.create(context.Translator.prototype);
+
+  // DOM node stripping.
+  let usedSelector = '';
+  const fakeClone = {
+    textContent: 'Hello world',
+    querySelectorAll(selector) {
+      usedSelector = selector;
+      return [{ remove() { fakeClone.removed = (fakeClone.removed || 0) + 1; } }];
+    }
+  };
+  const el = { cloneNode: () => fakeClone };
+  assert.equal(translator.extractCleanText(el), 'Hello world');
+  assert.equal(fakeClone.removed, 1);
+  for (const token of ['codeContainer', 'codeBlock', 'mention', 'timestamp_', 'edited_', 'emojiContainer', 'time', 'svg']) {
+    assert.ok(usedSelector.includes(token), `Missing selector token: ${token}`);
+  }
+
+  // Raw text filtering.
+  const mixed = [
+    'Hello from Czechia!',
+    '```js',
+    'const x = 1;',
+    '```',
+    'Check `npm test` and https://example.com/a/b www.example.org',
+    'Ping <@123456> in <#789012> at <t:1700000000:R> <:smile:999>',
+    '{',
+    '  "status": "ok",',
+    '}',
+    '[2027-01-02T12:00:00Z] [INFO] Started server',
+    '    at Object.<anonymous> (/home/user/app.js:12:3)',
+    '$ git status',
+    '/usr/local/bin/node',
+    '| --- | --- |',
+    'All good now.'
+  ].join('\n');
+  assert.equal(
+    translator.filterFormattedText(mixed),
+    'Hello from Czechia!\nCheck   and  \nPing  in  at  \nAll good now.'
+  );
+
+  // Only formatted/technical/numeric/symbol content returns empty string.
+  assert.equal(translator.filterFormattedText('https://example.com ```const a = 1;```'), '');
+  assert.equal(translator.filterFormattedText('12345 67890 !@#'), '');
+  assert.equal(translator.filterFormattedText('<@12345> <:wave:67890>'), '');
+  assert.equal(translator.filterFormattedText('{\n  "key": "value"\n}'), '');
 });
 
 test('ElementTranslator disables auto-translate and keeps channel toolbar untouched', () => {

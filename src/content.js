@@ -32,6 +32,7 @@ const CONFIG = {
   // Translation settings
   UPDATE_DEBOUNCE_MS: 150,            // Coalesce message/scroll changes
   DBLCLICK_DELAY_MS: 220,             // Distinguish single-click from double-click on Discord icons
+  HOVER_ORIGINAL_DELAY_MS: 1000,      // Delay before hovering a translated message reveals original
   MAX_CACHE_ENTRIES: 200,             // Bound retained translations per tab
   TRANSLATION_API_URL: 'http://127.0.0.1:5001', // Default; overridden by extension settings
   TRANSLATION_TIMEOUT_MS: 15 * 60 * 1000, // Total timeout including queue time
@@ -464,6 +465,11 @@ class DiscordTranslator {
       if (area === 'local' && changes.translatorActive && !this.context?.isInvalid) {
         this.setActive(changes.translatorActive.newValue !== false);
       }
+      if (area === 'local' && changes.discordAutoTranslateAuthors &&
+          this.supportsAutoTranslate && !this.context?.isInvalid) {
+        this.applyStoredAutoTranslateAuthors(changes.discordAutoTranslateAuthors.newValue, true);
+        this.refreshAllGroupIcons();
+      }
     };
     extensionApi.storage?.onChanged?.addListener(onSettingsChanged);
     this.context?.onInvalidated?.(() => {
@@ -489,9 +495,12 @@ class DiscordTranslator {
     }
 
     try {
-      const stored = await extensionApi.storage.local.get('translatorActive');
+      const stored = await extensionApi.storage.local.get(['translatorActive', 'discordAutoTranslateAuthors']);
       if (revision !== this.stateRevision) return;
       this.isActive = stored?.translatorActive !== false;
+      if (this.supportsAutoTranslate && stored?.discordAutoTranslateAuthors) {
+        this.applyStoredAutoTranslateAuthors(stored.discordAutoTranslateAuthors, false);
+      }
       logger.log(`📊 Current state: ${this.isActive ? 'ON' : 'OFF'}`);
     } catch (error) {
       logger.error('Error checking state:', error);
@@ -793,7 +802,7 @@ class DiscordTranslator {
       }
       this.refreshGroupIcon(group);
     }
-    this.autoTranslateNewMessages();
+    this.autoTranslateNewMessages(allMessages);
   }
 
   extractNumericMessageId(messageId) {
@@ -896,6 +905,43 @@ class DiscordTranslator {
     this.refreshChannelAutoToggle();
   }
 
+  applyStoredAutoTranslateAuthors(storedMap, captureNewBaseline = false) {
+    if (!this.supportsAutoTranslate) return;
+    const authors = (this.autoTranslateAuthors ??= new Map());
+    const next = (storedMap && typeof storedMap === 'object' && !Array.isArray(storedMap)) ? storedMap : {};
+    for (const id of [...authors.keys()]) {
+      if (!Object.prototype.hasOwnProperty.call(next, id)) {
+        authors.delete(id);
+      }
+    }
+    let baseline = null;
+    for (const [id, rawLabel] of Object.entries(next)) {
+      if (!id || typeof rawLabel !== 'string') continue;
+      const label = rawLabel.trim() || 'this author';
+      if (authors.has(id)) {
+        authors.get(id).label = label;
+      } else if (captureNewBaseline) {
+        baseline ??= this.captureAutoTranslateBaseline();
+        authors.set(id, { label, maxNumericId: baseline.maxNumericId, seenIds: new Set(baseline.seenIds) });
+      } else {
+        authors.set(id, { label, maxNumericId: null, seenIds: null });
+      }
+    }
+  }
+
+  async saveAutoTranslateAuthors() {
+    if (!this.supportsAutoTranslate || !extensionApi?.storage?.local?.set) return;
+    const serialized = {};
+    for (const [id, entry] of this.autoTranslateAuthors?.entries() || []) {
+      serialized[id] = entry.label;
+    }
+    try {
+      await extensionApi.storage.local.set({ discordAutoTranslateAuthors: serialized });
+    } catch (error) {
+      logger.error('Error saving auto-translate authors:', error);
+    }
+  }
+
   async toggleAuthorAutoTranslate(group) {
     if (!this.supportsAutoTranslate || !this.isActive || this.context?.isInvalid || !group) return;
     const author = group.author || this.getGroupAuthor(group.key);
@@ -904,19 +950,25 @@ class DiscordTranslator {
     if (authors.has(author.id)) {
       authors.delete(author.id);
       this.refreshAllGroupIcons();
+      void this.saveAutoTranslateAuthors();
       return;
     }
     const baseline = this.captureAutoTranslateBaseline();
     authors.set(author.id, { label: author.label, ...baseline });
     this.refreshAllGroupIcons();
+    void this.saveAutoTranslateAuthors();
     await this.translateMessageGroup(group, { auto: true, showIfTranslated: true });
   }
 
   resetAutoTranslate() {
     this.autoTranslateChannel = false;
     this.autoTranslateChannelBaseline = null;
-    this.autoTranslateAuthors?.clear();
     this.autoTranslatedIds?.clear();
+    // Keep persisted authors across channel switches and disables, but reset their per-channel baselines.
+    for (const entry of this.autoTranslateAuthors?.values() || []) {
+      entry.maxNumericId = null;
+      entry.seenIds = null;
+    }
     this.refreshChannelAutoToggle();
     this.refreshAllGroupIcons();
   }
@@ -927,11 +979,30 @@ class DiscordTranslator {
     }
   }
 
-  autoTranslateNewMessages() {
+  autoTranslateNewMessages(allMessages) {
     if (!this.supportsAutoTranslate || !this.isActive || this.context?.isInvalid) return;
     const hasChannel = !!(this.autoTranslateChannel && this.autoTranslateChannelBaseline);
     const hasAuthors = (this.autoTranslateAuthors?.size || 0) > 0;
     if (!hasChannel && !hasAuthors) return;
+    // Initialize per-channel baselines for persisted authors after reload or channel switch.
+    if (hasAuthors) {
+      let needsBaseline = false;
+      for (const entry of this.autoTranslateAuthors.values()) {
+        if (entry.seenIds === null || entry.seenIds === undefined) {
+          needsBaseline = true;
+          break;
+        }
+      }
+      if (needsBaseline) {
+        const baseline = this.captureAutoTranslateBaseline(allMessages);
+        for (const entry of this.autoTranslateAuthors.values()) {
+          if (entry.seenIds === null || entry.seenIds === undefined) {
+            entry.maxNumericId = baseline.maxNumericId;
+            entry.seenIds = new Set(baseline.seenIds);
+          }
+        }
+      }
+    }
     const attempted = (this.autoTranslatedIds ??= new Set());
     for (const group of this.messageGroups.values()) {
       const authorBaseline = group.author ? this.autoTranslateAuthors?.get(group.author.id) : null;
@@ -1329,23 +1400,56 @@ class DiscordTranslator {
   extractCleanText(element) {
     const clone = element.cloneNode(true);
     
-    // Remove Discord-specific elements including code blocks
+    // Remove Discord-specific and formatted elements
     const elementsToRemove = clone.querySelectorAll(
       '[class*="repliedMessage"], ' +
       '[class*="repliedText"], ' +
       '[class*="embed"], ' +
       'pre, code, ' +
-      'img, video, audio'
+      '[class*="codeContainer"], ' +
+      '[class*="codeBlock"], ' +
+      '[class*="mention"], ' +
+      '[class*="timestamp_"], ' +
+      '[class*="edited_"], ' +
+      'time, ' +
+      '[class*="emojiContainer"], ' +
+      'img, video, audio, svg'
     );
     
     elementsToRemove.forEach(el => el.remove());
     
-    let text = clone.textContent || '';
-    
-    // Remove URLs
+    return this.filterFormattedText(clone.textContent || '');
+  }
+
+  /**
+   * Filter out formatted, technical, and non-translatable content
+   */
+  filterFormattedText(rawText) {
+    let text = String(rawText || '');
+    // Strip fenced and inline code
+    text = text.replace(/```[\s\S]*?```/g, ' ');
+    text = text.replace(/`[^`\n]+`/g, ' ');
+    // Strip URLs and raw Discord tokens (mentions, timestamps, custom emoji)
     text = text.replace(/https?:\/\/[^\s]+/g, '');
-    
-    return text.trim();
+    text = text.replace(/\bwww\.[^\s]+/g, '');
+    text = text.replace(/<@!?\d+>|<@&\d+>|<#\d+>|<t:\d+(?::[tTdDfFR])?>|<a?:\w+:\d+>/g, '');
+
+    const filteredLines = text.split('\n').filter(line => {
+      if (/^\s*[{}\[\],]+\s*$/.test(line)) return false;
+      if (/^\s*"[^"]+"\s*:\s*.+$/.test(line)) return false;
+      if (/^\s*at\s+\S+\s*\(.*\)\s*$/.test(line)) return false;
+      if (/^\s*File\s+"[^"]+",\s+line\s+\d+/.test(line)) return false;
+      if (/^\s*\[?\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}/.test(line)) return false;
+      if (/^\s*\[(INFO|WARN|WARNING|ERROR|DEBUG|TRACE|FATAL)\b/i.test(line)) return false;
+      if (/^\s*[$#>]\s+\S+/.test(line)) return false;
+      if (/^\s*(?:[A-Za-z]:\\|\/(?:usr|etc|var|home|opt|tmp|bin|dev|proc)\/)\S*\s*$/.test(line)) return false;
+      if (/^\s*\|?[\s:|-]+\|?\s*$/.test(line)) return false;
+      return true;
+    });
+
+    const cleaned = filteredLines.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+    if (!/\p{L}/u.test(cleaned)) return '';
+    return cleaned;
   }
 
   /**
@@ -1387,10 +1491,92 @@ class DiscordTranslator {
       icon: flagIcon,
       showingTranslation: false,
       complete,
+      hoverTimer: null,
+      hoveringOriginal: false,
+      hoverCleanup: null,
       timestamp: Date.now()
     };
     this.messageTranslations.set(messageId, state);
     this.setTranslationVisible(state, true);
+    this.attachOriginalHoverPreview(state);
+  }
+
+  applyTranslationDisplay(state, showTranslation) {
+    if (showTranslation) {
+      state.element.style.setProperty('display', 'none', 'important');
+      state.translatedElement.hidden = false;
+    } else {
+      if (state.originalDisplay) {
+        state.element.style.setProperty('display', state.originalDisplay, state.originalPriority);
+      } else {
+        state.element.style.removeProperty('display');
+      }
+      state.translatedElement.hidden = true;
+    }
+  }
+
+  attachOriginalHoverPreview(state) {
+    if (typeof state.translatedElement.addEventListener !== 'function' ||
+        typeof state.element.addEventListener !== 'function') {
+      return;
+    }
+    const clearTimer = () => {
+      if (state.hoverTimer !== null) {
+        clearTimeout(state.hoverTimer);
+        state.hoverTimer = null;
+      }
+    };
+    const revealOriginal = () => {
+      state.hoverTimer = null;
+      if (!state.showingTranslation || !state.element.isConnected ||
+          !state.translatedElement.isConnected || this.isMessageBeingEdited(state.element)) {
+        return;
+      }
+      state.hoveringOriginal = true;
+      this.applyTranslationDisplay(state, false);
+    };
+    const restoreTranslated = () => {
+      clearTimer();
+      if (!state.hoveringOriginal) return;
+      state.hoveringOriginal = false;
+      if (state.showingTranslation && state.element.isConnected &&
+          state.translatedElement.isConnected && !this.isMessageBeingEdited(state.element)) {
+        this.applyTranslationDisplay(state, true);
+      }
+    };
+    const onTranslatedEnter = () => {
+      if (!state.showingTranslation || state.hoveringOriginal) return;
+      clearTimer();
+      state.hoverTimer = setTimeout(revealOriginal, CONFIG.HOVER_ORIGINAL_DELAY_MS);
+    };
+    const onTranslatedLeave = () => {
+      clearTimer();
+    };
+    const onOriginalLeave = () => {
+      restoreTranslated();
+    };
+
+    state.translatedElement.addEventListener('mouseenter', onTranslatedEnter);
+    state.translatedElement.addEventListener('mouseleave', onTranslatedLeave);
+    state.element.addEventListener('mouseleave', onOriginalLeave);
+
+    const row = state.element.closest?.('[id^="chat-messages-"]') || state.element.parentElement;
+    const attachRow = row && row !== state.element && row !== state.translatedElement &&
+      typeof row.addEventListener === 'function';
+    if (attachRow) {
+      row.addEventListener('mouseleave', restoreTranslated);
+    }
+
+    state.hoverCleanup = () => {
+      clearTimer();
+      state.hoveringOriginal = false;
+      state.translatedElement.removeEventListener?.('mouseenter', onTranslatedEnter);
+      state.translatedElement.removeEventListener?.('mouseleave', onTranslatedLeave);
+      state.element.removeEventListener?.('mouseleave', onOriginalLeave);
+      if (attachRow) {
+        row.removeEventListener?.('mouseleave', restoreTranslated);
+      }
+    };
   }
 
   updateTranslation(messageId, text, complete = false) {
@@ -1422,17 +1608,12 @@ class DiscordTranslator {
   setTranslationVisible(state, showTranslation) {
     const group = state.icon?.translationGroup;
     if (group) showTranslation = group.showingTranslation;
-    if (showTranslation) {
-      state.element.style.setProperty('display', 'none', 'important');
-      state.translatedElement.hidden = false;
-    } else {
-      if (state.originalDisplay) {
-        state.element.style.setProperty('display', state.originalDisplay, state.originalPriority);
-      } else {
-        state.element.style.removeProperty('display');
-      }
-      state.translatedElement.hidden = true;
+    if (state.hoverTimer !== null && state.hoverTimer !== undefined) {
+      clearTimeout(state.hoverTimer);
+      state.hoverTimer = null;
     }
+    state.hoveringOriginal = false;
+    this.applyTranslationDisplay(state, showTranslation);
     state.showingTranslation = showTranslation;
     if (group) {
       this.refreshGroupIcon(group);
@@ -1462,6 +1643,8 @@ class DiscordTranslator {
   }
 
   restoreTranslation(state, removeIcon = true) {
+    state.hoverCleanup?.();
+    state.hoverCleanup = null;
     if (state.originalDisplay) {
       state.element.style.setProperty('display', state.originalDisplay, state.originalPriority);
     } else {
@@ -1614,7 +1797,7 @@ class ElementTranslator extends DiscordTranslator {
   extractCleanText(element) {
     const clone = element.cloneNode(true);
     clone.querySelectorAll('mx-reply, .mx_ReplyTile, .mx_ReplyChain, .mx_TextualBody_urlPreviews, .mx_LinkPreviewWidget, .mx_MTextBody_edited, [data-textual-body-annotation-wrapper] > button, pre, code, img, video, audio').forEach(node => node.remove());
-    return clone.textContent.replace(/https?:\/\/[^\s]+/g, '').trim();
+    return this.filterFormattedText(clone.textContent || '');
   }
 
   collectMessageGroups(allMessages) {
